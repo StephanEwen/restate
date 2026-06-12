@@ -29,6 +29,7 @@ pub mod types;
 
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -44,6 +45,7 @@ use restate_bifrost::{Bifrost, LogEntry, MaybeRecord};
 use restate_core::network::{
     Incoming, Oneshot, Reciprocal, Rpc, ServiceMessage, ServiceStream, TransportConnect, Verdict,
 };
+use restate_core::runtime_metrics::{ProcessorMetricsSnapshot, runtime_metrics};
 use restate_core::{
     Metadata, ShutdownError, TaskCenter, TaskKind, cancellation_watcher, my_node_id,
 };
@@ -61,7 +63,7 @@ use restate_storage_api::{StorageError, Transaction};
 use restate_types::cluster::cluster_state::{PartitionProcessorStatus, ReplayStatus, RunMode};
 use restate_types::config::Configuration;
 use restate_types::epoch::EpochMetadata;
-use restate_types::identifiers::LeaderEpoch;
+use restate_types::identifiers::{LeaderEpoch, PartitionId};
 use restate_types::logs::{
     KeyFilter, Keys, Lsn, MatchKeyQuery, Record, RecordDecodeError, SequenceNumber,
 };
@@ -99,7 +101,7 @@ use crate::metric_definitions::{
     REASON_LABEL,
 };
 use crate::partition::leadership::LeadershipState;
-use crate::partition::state_machine::{ActionCollector, StateMachine};
+use crate::partition::state_machine::{ActionCollector, ProcessorActivityCounters, StateMachine};
 use crate::partition_processor_manager::PartitionLeaderHandlesRegistry;
 use crate::rule_book_cache::RuleBookCacheHandle;
 
@@ -190,7 +192,9 @@ impl PartitionProcessorBuilder {
             rule_book_cache,
         } = self;
 
-        let partition_id_str = partition_store.partition_id().to_restring();
+        let partition_id = partition_store.partition_id();
+        let partition_id_str = partition_id.to_restring();
+        let invoker_bytes_counter = runtime_metrics().invoker_bytes_counter(partition_id);
         let state_machine =
             Self::create_state_machine(&mut partition_store, rule_book_cache.clone()).await?;
 
@@ -261,6 +265,12 @@ impl PartitionProcessorBuilder {
             trim_queue,
             last_applied_log_lsn_watch,
             cached_epoch_metadata,
+            partition_id,
+            invoker_bytes_counter,
+            runtime_metrics_last_at: Instant::now(),
+            runtime_metrics_last: ProcessorActivityCounters::default(),
+            runtime_metrics_last_invoker_bytes: 0,
+            _metrics_guard: ProcessorMetricsGuard { partition_id },
         })
     }
 
@@ -345,6 +355,78 @@ pub struct PartitionProcessor<T> {
     last_applied_log_lsn_watch: watch::Sender<Lsn>,
     cached_epoch_metadata: Option<CachedEpochMetadata>,
     key_filter: KeyFilter,
+
+    // --- ephemeral runtime metrics (best-effort, point-in-time) ---
+    partition_id: PartitionId,
+    /// Cumulative invoker→service bytes for this partition (written by the
+    /// invoker with a relaxed add, read here to derive a per-second rate).
+    invoker_bytes_counter: Arc<AtomicU64>,
+    runtime_metrics_last_at: Instant,
+    runtime_metrics_last: ProcessorActivityCounters,
+    runtime_metrics_last_invoker_bytes: u64,
+    /// Drops this partition's runtime-metrics entry when the processor is torn down.
+    _metrics_guard: ProcessorMetricsGuard,
+}
+
+impl<T: TransportConnect> PartitionProcessor<T> {
+    /// Turns the (non-atomic, single-writer) state-machine activity counters and
+    /// the (relaxed-atomic) invoker byte counter into per-second rates and
+    /// publishes a snapshot to the ephemeral runtime-metrics registry. Cheap and
+    /// best-effort; called off the apply hot path on the ~500ms status tick.
+    fn sample_runtime_metrics(&mut self) {
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(self.runtime_metrics_last_at)
+            .as_secs_f64();
+        let cur = self.state_machine.metrics;
+        let invoker_bytes = self.invoker_bytes_counter.load(Ordering::Relaxed);
+
+        if elapsed > 0.0 && self.leadership_state.is_leader() {
+            runtime_metrics().publish_processor(
+                self.partition_id,
+                ProcessorMetricsSnapshot {
+                    invocations_per_sec: cur
+                        .invocations
+                        .saturating_sub(self.runtime_metrics_last.invocations)
+                        as f64
+                        / elapsed,
+                    events_per_sec: cur.events.saturating_sub(self.runtime_metrics_last.events)
+                        as f64
+                        / elapsed,
+                    actions_per_sec: cur
+                        .actions
+                        .saturating_sub(self.runtime_metrics_last.actions)
+                        as f64
+                        / elapsed,
+                    invoker_to_service_bytes_per_sec: invoker_bytes
+                        .saturating_sub(self.runtime_metrics_last_invoker_bytes)
+                        as f64
+                        / elapsed,
+                },
+            );
+        } else if !self.leadership_state.is_leader() {
+            // Not (or no longer) leader: stop reporting a row for this partition.
+            runtime_metrics().remove_processor(self.partition_id);
+        }
+
+        self.runtime_metrics_last = cur;
+        self.runtime_metrics_last_invoker_bytes = invoker_bytes;
+        self.runtime_metrics_last_at = now;
+    }
+}
+
+/// Removes this partition's entry from the ephemeral runtime-metrics registry
+/// when the processor is torn down. Implemented as a separate guard type (rather
+/// than `Drop` on `PartitionProcessor` itself) so that `run(mut self)` can still
+/// move non-`Copy` fields out of the processor.
+struct ProcessorMetricsGuard {
+    partition_id: PartitionId,
+}
+
+impl Drop for ProcessorMetricsGuard {
+    fn drop(&mut self) {
+        runtime_metrics().remove_processor(self.partition_id);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -664,6 +746,7 @@ where
                         old.clone_from(&self.status);
                         old.updated_at = MillisSinceEpoch::now();
                     });
+                    self.sample_runtime_metrics();
                 }
                 operation = Self::read_entries(&mut record_stream, config.worker.max_command_batch_size(), &mut command_buffer) => {
                     // check that reading has succeeded

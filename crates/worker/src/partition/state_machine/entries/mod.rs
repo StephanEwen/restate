@@ -45,7 +45,8 @@ use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
 use restate_types::identifiers::InvocationId;
 use restate_types::journal_v2::raw::RawEntry;
 use restate_types::journal_v2::{
-    Command, CommandMetadata, Completion, Entry, EntryMetadata, EntryType,
+    Command, CommandMetadata, CompleteAwakeableResult, CompletePromiseValue, Completion, Entry,
+    EntryMetadata, EntryType, OutputResult,
 };
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 
@@ -69,7 +70,41 @@ use crate::partition::state_machine::entries::send_signal_command::ApplySendSign
 use crate::partition::state_machine::entries::set_state_command::ApplySetStateCommand;
 use crate::partition::state_machine::entries::sleep_command::ApplySleepCommand;
 use crate::partition::state_machine::lifecycle::VerifyOrMigrateJournalTableToV2Command;
-use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
+use crate::partition::state_machine::{
+    CommandHandler, Error, StateMachineApplyContext, action_units,
+};
+
+/// User-facing "actions" contributed by a command, metered by payload size
+/// (one action per started 64 KiB, minimum one). `Input` is excluded here
+/// because it is counted at the invocation-init site (it is filtered out before
+/// reaching this apply path).
+fn command_action_units(cmd: &Command) -> u64 {
+    match cmd {
+        Command::Input(_) => 0,
+        Command::Output(c) => action_units(match &c.result {
+            OutputResult::Success(b) => b.len(),
+            OutputResult::Failure(_) => 0,
+        }),
+        Command::SetState(c) => action_units(c.value.len()),
+        Command::CompletePromise(c) => action_units(match &c.value {
+            CompletePromiseValue::Success(b) => b.len(),
+            CompletePromiseValue::Failure(_) => 0,
+        }),
+        Command::Call(c) => action_units(c.request.parameter.len()),
+        Command::OneWayCall(c) => action_units(c.request.parameter.len()),
+        Command::CompleteAwakeable(c) => action_units(match &c.result {
+            CompleteAwakeableResult::Success(b) => b.len(),
+            CompleteAwakeableResult::Failure(_) => 0,
+        }),
+        // getState / awaitPromise / setTimer / run: payload-less user actions.
+        Command::GetLazyState(_) | Command::GetEagerState(_) => 1,
+        Command::GetPromise(_) | Command::PeekPromise(_) => 1,
+        Command::Sleep(_) => 1,
+        Command::Run(_) => 1,
+        // Other command types are not part of the user-facing action set.
+        _ => 0,
+    }
+}
 
 pub(super) struct OnJournalEntryCommand {
     pub(super) invocation_id: InvocationId,
@@ -168,6 +203,9 @@ where
                     "entry" => entry.ty().prometheus_label(),
                 )
                 .increment(1);
+
+                // Ephemeral runtime metrics: every journal entry is an "event".
+                ctx.metrics.events += 1;
             }
 
             // --- Process entry effect
@@ -175,6 +213,12 @@ where
                 EntryType::Command(_) => {
                     let cmd = entry.decode::<ServiceProtocolV4Codec, Command>()?;
                     related_completion_ids = cmd.related_completion_ids();
+
+                    // Ephemeral runtime metrics: user-facing actions, metered by
+                    // payload size (one action per started 64 KiB).
+                    if ctx.is_leader {
+                        ctx.metrics.actions += command_action_units(&cmd);
+                    }
                     match cmd {
                         Command::Input(_)
                         | Command::Output(_)

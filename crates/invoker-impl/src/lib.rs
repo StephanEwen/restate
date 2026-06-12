@@ -123,6 +123,7 @@ trait InvocationTaskRunner<SR> {
 }
 
 struct DefaultInvocationTaskRunner<EE, Schemas> {
+    invoker_id: InvokerId,
     client: ServiceClient,
     entry_enricher: EE,
     schemas: Live<Schemas>,
@@ -155,6 +156,7 @@ where
             .name("invocation-task")
             .spawn(
                 InvocationTask::new(
+                    PartitionId::from(self.invoker_id),
                     self.client.clone(),
                     invocation_id,
                     invocation_target,
@@ -264,6 +266,7 @@ impl<StorageReader, TEntryEnricher, Schemas> Service<StorageReader, TEntryEnrich
                 invocation_tasks_tx,
                 invocation_tasks_rx,
                 invocation_task_runner: DefaultInvocationTaskRunner {
+                    invoker_id,
                     client,
                     entry_enricher,
                     schemas: Live::clone(&schemas),

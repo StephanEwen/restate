@@ -23,6 +23,7 @@ pub mod metric_definitions;
 pub mod network;
 pub mod partitions;
 pub mod protobuf;
+pub mod runtime_metrics;
 pub mod task_center;
 pub use error::*;
 

@@ -36,7 +36,7 @@ use restate_memory::{LocalMemoryLease, LocalMemoryPool, PinnableMemoryStream};
 use restate_service_client::{Request, ResponseBody, ServiceClient, ServiceClientError};
 use restate_types::LimitKey;
 use restate_types::deployment::PinnedDeployment;
-use restate_types::identifiers::InvocationId;
+use restate_types::identifiers::{InvocationId, PartitionId};
 use restate_types::invocation::InvocationTarget;
 use restate_types::journal::EntryIndex;
 use restate_types::journal::enriched::EnrichedRawEntry;
@@ -259,6 +259,9 @@ pub(super) struct InvocationTask<EE, DMR> {
     client: ServiceClient,
 
     // Connection params
+    /// Partition this invoker serves (one invoker per partition). Used to
+    /// attribute invoker→service throughput to the leader in `metric_processor`.
+    partition_id: PartitionId,
     invocation_id: InvocationId,
     invocation_target: InvocationTarget,
     limit_key: LimitKey<ReString>,
@@ -342,6 +345,7 @@ where
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        partition_id: PartitionId,
         client: ServiceClient,
         invocation_id: InvocationId,
         invocation_target: InvocationTarget,
@@ -361,6 +365,7 @@ where
         allow_protocol_v7: bool,
     ) -> Self {
         Self {
+            partition_id,
             client,
             invocation_id,
             invocation_target,

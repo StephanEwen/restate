@@ -16,6 +16,7 @@ use bytestring::ByteString;
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use metrics::{counter, histogram};
+use restate_core::runtime_metrics::runtime_metrics;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -229,6 +230,9 @@ where
                 .await
                 .map_err(|e| HandlerError::Body(e.into()))?
                 .to_bytes();
+            // Ephemeral ingress throughput: one relaxed add per request (size is
+            // known once here, not per chunk). Powers the `metrics_node` table.
+            runtime_metrics().add_ingress_bytes(body.len() as u64);
             trace!(rpc.request = ?body);
 
             // Validate content-type and body
@@ -319,6 +323,10 @@ where
         invocation_target_metadata: InvocationTargetMetadata,
         dispatcher: Dispatcher,
     ) -> Result<Response<Full<Bytes>>, HandlerError> {
+        // Count this request as awaiting an invocation result for the duration
+        // of the call. The guard is released on drop, including early returns
+        // and a client disconnecting mid-wait. Powers `waiting_invocations`.
+        let _awaiting_result = runtime_metrics().ingress_awaiting_result();
         let response = dispatcher
             .call(invocation_request)
             .instrument(trace_span!("Waiting for response"))

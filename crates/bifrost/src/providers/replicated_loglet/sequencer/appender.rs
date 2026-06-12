@@ -238,9 +238,16 @@ impl<T: TransportConnect> SequencerAppender<T> {
                     .stats
                     .increment_committed(self.records.len() as u64);
 
+                let committed_bytes = self.records.estimated_encode_size() as u64;
                 self.sequencer_shared_state
                     .stats
-                    .increment_bytes_committed(self.records.estimated_encode_size() as u64);
+                    .increment_bytes_committed(committed_bytes);
+
+                // Ephemeral runtime metrics: per-log bifrost append volume (drives
+                // the `metrics_log` table). One relaxed add per committed batch.
+                restate_core::runtime_metrics::runtime_metrics()
+                    .log_bytes_counter(u32::from(self.sequencer_shared_state.loglet_id().log_id()))
+                    .fetch_add(committed_bytes, std::sync::atomic::Ordering::Relaxed);
 
                 self.sequencer_shared_state
                     .stats

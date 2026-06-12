@@ -29,9 +29,8 @@ pub struct LoadShedLayer {
 
 impl LoadShedLayer {
     pub fn new(permits: usize) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(permits)),
-        }
+        let semaphore = Arc::new(Semaphore::new(permits));
+        Self { semaphore }
     }
 }
 

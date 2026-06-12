@@ -187,6 +187,13 @@ impl RemoteScannerManager {
     pub fn remote_scanner_service(&self) -> Arc<dyn RemoteScannerService> {
         self.remote_scanner.clone()
     }
+
+    /// Returns the [`Metadata`] handle this manager was built with. Used by
+    /// node-fan-out tables to build their node locators without depending on a
+    /// global `Metadata::current()` (which isn't available in some test setups).
+    pub fn metadata(&self) -> Metadata {
+        self.metadata.clone()
+    }
 }
 
 // ----- remote partition scanner -----

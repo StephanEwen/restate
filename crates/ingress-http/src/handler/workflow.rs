@@ -13,6 +13,7 @@ use http::{Method, Request, Response};
 use http_body_util::Full;
 use tracing::{info, warn};
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_types::errors::GenericError;
 use restate_types::identifiers::ServiceId;
 use restate_types::invocation::InvocationQuery;
@@ -69,6 +70,11 @@ where
             restate.workflow.id = %workflow_id,
             "Processing workflow attach request"
         );
+
+        // Workflow attach blocks until the workflow produces its result, so
+        // count it as awaiting a result (released on drop). Powers
+        // `waiting_invocations`.
+        let _awaiting_result = runtime_metrics().ingress_awaiting_result();
 
         // Wait on response
         let response = match self

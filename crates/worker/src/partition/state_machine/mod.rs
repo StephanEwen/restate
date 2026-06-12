@@ -226,6 +226,10 @@ pub struct StateMachine {
     pub(crate) rule_book_cache: RuleBookCacheHandle,
 
     pub(crate) partition_key_range: KeyRange,
+
+    /// Ephemeral, best-effort activity counters (leader only); see
+    /// [`ProcessorActivityCounters`].
+    pub(crate) metrics: ProcessorActivityCounters,
 }
 
 impl Debug for StateMachine {
@@ -237,6 +241,40 @@ impl Debug for StateMachine {
             .field("min_restate_version", &self.min_restate_version)
             .field("enabled_features", &self.enabled_features)
             .finish()
+    }
+}
+
+/// Non-atomic, single-writer activity counters maintained by the partition
+/// processor's apply loop (leader only). They are turned into per-second rates
+/// on the processor's status tick (see `partition/mod.rs`) and published to the
+/// ephemeral runtime-metrics registry; nothing here is read cross-thread, so no
+/// atomics are needed on this hot path.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct ProcessorActivityCounters {
+    pub invocations: u64,
+    pub events: u64,
+    pub actions: u64,
+}
+
+/// Number of billable "actions" for a payload of `payload_len` bytes: one action
+/// per started 64 KiB, with a minimum of one.
+#[inline]
+pub(crate) fn action_units(payload_len: usize) -> u64 {
+    (payload_len as u64).div_ceil(64 * 1024).max(1)
+}
+
+#[cfg(test)]
+mod action_units_tests {
+    use super::action_units;
+
+    #[test]
+    fn one_action_per_started_64kib_minimum_one() {
+        assert_eq!(action_units(0), 1);
+        assert_eq!(action_units(1), 1);
+        assert_eq!(action_units(64 * 1024), 1);
+        assert_eq!(action_units(64 * 1024 + 1), 2);
+        assert_eq!(action_units(128 * 1024), 2);
+        assert_eq!(action_units(128 * 1024 + 1), 3);
     }
 }
 
@@ -350,6 +388,7 @@ impl StateMachine {
             schema,
             rule_book,
             rule_book_cache,
+            metrics: ProcessorActivityCounters::default(),
         }
     }
 }
@@ -370,6 +409,8 @@ pub(crate) struct StateMachineApplyContext<'a, S> {
     rule_book_cache: &'a RuleBookCacheHandle,
     partition_key_range: KeyRange,
     is_leader: bool,
+    /// Ephemeral activity counters; incremented on the leader only.
+    metrics: &'a mut ProcessorActivityCounters,
 }
 
 trait CommandHandler<CTX> {
@@ -413,6 +454,7 @@ impl StateMachine {
                 rule_book_cache: &self.rule_book_cache,
                 partition_key_range: self.partition_key_range,
                 is_leader,
+                metrics: &mut self.metrics,
             }
             .on_apply(envelope)
             .await;
@@ -1502,6 +1544,17 @@ impl<S> StateMachineApplyContext<'_, S> {
                 "entry" => "Command/Input",
             )
             .increment(1);
+
+            // Ephemeral runtime metrics: a new invocation, one journal event,
+            // and one action per started 64 KiB of input payload.
+            self.metrics.invocations += 1;
+            self.metrics.events += 1;
+            self.metrics.actions += action_units(
+                invocation_input
+                    .as_ref()
+                    .map(|i| i.argument.len())
+                    .unwrap_or(0),
+            );
         }
 
         if let Some(invocation_input) = invocation_input {
@@ -1536,6 +1589,12 @@ impl<S> StateMachineApplyContext<'_, S> {
     where
         S: WriteJournalTable + WriteInvocationStatusTable + journal_table_v2::WriteJournalTable,
     {
+        // Capture the input payload size before the value is consumed below.
+        let input_payload_len = invocation_input
+            .as_ref()
+            .map(|i| i.argument.len())
+            .unwrap_or(0);
+
         // Only init the journal if we have some invocation input
         if let Some(invocation_input) = invocation_input {
             self.init_journal(
@@ -1555,6 +1614,12 @@ impl<S> StateMachineApplyContext<'_, S> {
                 "entry" => "Command/Input",
             )
             .increment(1);
+
+            // Ephemeral runtime metrics: a new invocation, one journal event,
+            // and one action per started 64 KiB of input payload.
+            self.metrics.invocations += 1;
+            self.metrics.events += 1;
+            self.metrics.actions += action_units(input_payload_len);
 
             let _start = instrumentation::create_invocation_start_span(
                 invocation_id,

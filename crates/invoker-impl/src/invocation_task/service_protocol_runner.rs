@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,6 +22,7 @@ use prost::Message;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_errors::warn_it;
 use restate_memory::{LocalMemoryLease, LocalMemoryPool, PinnableMemoryStream};
 use restate_service_client::{Method, Parts, Request};
@@ -75,6 +77,12 @@ pub struct ServiceProtocolRunner<'a, EE, DMR> {
 
     // task state
     next_journal_index: EntryIndex,
+
+    /// Ephemeral runtime metrics: bytes exchanged with the service during this
+    /// attempt (request frames sent + response frames received). Accumulated
+    /// without synchronization (single task) and flushed once on drop with a
+    /// relaxed `fetch_add` into this partition's invoker-byte counter.
+    bytes_to_service: u64,
 }
 
 impl<'a, EE, DMR> ServiceProtocolRunner<'a, EE, DMR>
@@ -98,6 +106,7 @@ where
             encoder,
             decoder,
             next_journal_index: 0,
+            bytes_to_service: 0,
         }
     }
 
@@ -555,6 +564,9 @@ where
         trace!(restate.protocol.message = ?msg, "Sending message");
         let buf = self.encoder.encode(msg);
 
+        // Ephemeral runtime metrics: count request bytes sent to the service.
+        self.bytes_to_service += buf.len() as u64;
+
         if http_stream_tx.send(Ok(leased_frame(buf, lease))).is_err() {
             return Err(InvokerError::UnexpectedClosedRequestStream);
         };
@@ -623,6 +635,8 @@ where
         parent_span_context: &ServiceInvocationSpanContext,
         buf: Bytes,
     ) -> TerminalLoopState<()> {
+        // Ephemeral runtime metrics: count response bytes received from the service.
+        self.bytes_to_service += buf.len() as u64;
         self.decoder.push(buf);
 
         while let Some((frame_header, frame)) = crate::shortcircuit!(self.decoder.consume_next()) {
@@ -710,6 +724,18 @@ where
                 self.next_journal_index += 1;
                 TerminalLoopState::Continue(())
             }
+        }
+    }
+}
+
+impl<EE, DMR> Drop for ServiceProtocolRunner<'_, EE, DMR> {
+    fn drop(&mut self) {
+        // Flush the accumulated invoker→service byte count once for this attempt
+        // with a single relaxed add (off the per-frame path). Best-effort.
+        if self.bytes_to_service > 0 {
+            runtime_metrics()
+                .invoker_bytes_counter(self.invocation_task.partition_id)
+                .fetch_add(self.bytes_to_service, Ordering::Relaxed);
         }
     }
 }

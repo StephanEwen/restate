@@ -8,7 +8,9 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -20,11 +22,12 @@ use tokio_stream::StreamExt as TokioStreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, trace, warn};
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_core::{ShutdownError, TaskCenter, TaskKind, cancellation_watcher};
 use restate_rocksdb::{IoMode, Priority, RocksDb};
 use restate_types::config::LocalLogletOptions;
 use restate_types::live::LiveLoad;
-use restate_types::logs::{LogletOffset, Record, SequenceNumber};
+use restate_types::logs::{LogletId, LogletOffset, Record, SequenceNumber};
 
 use super::keys::{MetadataKey, MetadataKind, RecordKey};
 use super::log_state::LogStateUpdates;
@@ -63,6 +66,10 @@ pub(crate) struct LogStoreWriter {
     rocksdb: Arc<RocksDb>,
     batch_acks_buf: Vec<Ack>,
     buffer: BytesMut,
+    /// Per-log cumulative append-byte counters, cached so the steady state is a
+    /// single relaxed `fetch_add` per log per batch (the global registry is only
+    /// locked on first sight of a log). Powers the `metrics_log` table.
+    append_byte_counters: HashMap<u32, Arc<AtomicU64>>,
 }
 
 impl LogStoreWriter {
@@ -71,7 +78,16 @@ impl LogStoreWriter {
             rocksdb,
             batch_acks_buf: Vec::default(),
             buffer: BytesMut::with_capacity(INITIAL_SERDE_BUFFER_SIZE),
+            append_byte_counters: HashMap::new(),
         }
+    }
+
+    /// Returns the cached cumulative append-byte counter for a log, creating it
+    /// (and registering it once) on first use.
+    fn append_byte_counter(&mut self, log_id: u32) -> &Arc<AtomicU64> {
+        self.append_byte_counters
+            .entry(log_id)
+            .or_insert_with(|| runtime_metrics().log_bytes_counter(log_id))
     }
 
     /// Must be called from task_center context
@@ -136,6 +152,8 @@ impl LogStoreWriter {
         self.batch_acks_buf.reserve(commands.len());
         let batch_acks = &mut self.batch_acks_buf;
         let buffer = &mut self.buffer;
+        // Per-log appended bytes for this batch (ephemeral runtime metrics).
+        let mut batch_log_bytes: HashMap<u32, u64> = HashMap::new();
         {
             let data_cf = self
                 .rocksdb
@@ -153,14 +171,22 @@ impl LogStoreWriter {
                     Some(DataUpdate::PutRecords {
                         first_offset,
                         payloads,
-                    }) => Self::put_records(
-                        &data_cf,
-                        buffer,
-                        &mut write_batch,
-                        command.loglet_id,
-                        first_offset,
-                        payloads,
-                    ),
+                    }) => {
+                        let log_id = u32::from(LogletId::new_unchecked(command.loglet_id).log_id());
+                        let bytes: u64 = payloads
+                            .iter()
+                            .map(|p| p.estimated_encode_size() as u64)
+                            .sum();
+                        *batch_log_bytes.entry(log_id).or_default() += bytes;
+                        Self::put_records(
+                            &data_cf,
+                            buffer,
+                            &mut write_batch,
+                            command.loglet_id,
+                            first_offset,
+                            payloads,
+                        )
+                    }
                     Some(DataUpdate::TrimLog {
                         old_trim_point,
                         new_trim_point,
@@ -195,6 +221,13 @@ impl LogStoreWriter {
 
         histogram!(BIFROST_LOCAL_WRITE_BATCH_SIZE_BYTES).record(write_batch.size_in_bytes() as f64);
         histogram!(BIFROST_LOCAL_WRITE_BATCH_COUNT).record(write_batch.len() as f64);
+
+        // Ephemeral runtime metrics: one relaxed add per log per batch.
+        for (log_id, bytes) in batch_log_bytes {
+            self.append_byte_counter(log_id)
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+
         self.commit(opts, write_batch).await;
     }
 

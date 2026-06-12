@@ -358,6 +358,24 @@ impl Node {
             remote_scanner_manager.register_node_scanner("bifrost_read_streams", local_scanner);
         }
 
+        // Register the ephemeral runtime-metrics scanners on every node. They
+        // read process-global, point-in-time gauges (empty on nodes that don't
+        // produce a given metric), so registering them unconditionally is cheap
+        // and lets any node serve its own rows over the isolated DataFusion
+        // fan-out without touching gossip / failure detection.
+        remote_scanner_manager.register_node_scanner(
+            "metrics_processor",
+            restate_storage_query_datafusion::metrics_processor::create_scanner(metadata.clone()),
+        );
+        remote_scanner_manager.register_node_scanner(
+            "metrics_node",
+            restate_storage_query_datafusion::metrics_node::create_scanner(metadata.clone()),
+        );
+        remote_scanner_manager.register_node_scanner(
+            "metrics_log",
+            restate_storage_query_datafusion::metrics_log::create_scanner(metadata.clone()),
+        );
+
         // Create a minimal QueryContext for the remote scanner server — it only
         // needs task_ctx() for physical expression deserialization.
         let scanner_query_context = QueryContext::create(&config.admin.query_engine, NoTables)
@@ -463,6 +481,17 @@ impl Node {
 
         // Start metadata manager
         spawn_metadata_manager(self.metadata_manager)?;
+
+        // Node-level sampler that turns the cumulative ingress/bifrost byte
+        // counters into per-second rates for the ephemeral runtime-metrics
+        // tables. Cheap, best-effort, off any hot path.
+        TaskCenter::spawn(
+            TaskKind::Background,
+            "runtime-metrics-sampler",
+            restate_core::runtime_metrics::run_rate_sampler(
+                restate_core::runtime_metrics::DEFAULT_SAMPLE_INTERVAL,
+            ),
+        )?;
 
         // spawn the node rpc server first to enable connecting to the metadata store
         TaskCenter::spawn(TaskKind::NodeRpcServer, "node-rpc-server", {

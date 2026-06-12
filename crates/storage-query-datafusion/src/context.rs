@@ -306,6 +306,31 @@ where
             &self.remote_scanner_manager,
         )?;
 
+        // ----- node-fan-out ephemeral runtime-metrics tables -----
+        // Best-effort, point-in-time gauges gathered over the isolated
+        // DataFusion swimlane. Registered with no local scanner; each node
+        // serves its own rows via the node scanners registered on the shared
+        // RemoteScannerManager (see `register_node_scanner` in the node crate).
+        let metadata = self.remote_scanner_manager.metadata();
+        crate::metrics_processor::register_self(
+            ctx,
+            metadata.clone(),
+            self.remote_scanner_manager.clone(),
+            None,
+        )?;
+        crate::metrics_node::register_self(
+            ctx,
+            metadata.clone(),
+            self.remote_scanner_manager.clone(),
+            None,
+        )?;
+        crate::metrics_log::register_self(
+            ctx,
+            metadata,
+            self.remote_scanner_manager.clone(),
+            None,
+        )?;
+
         ctx.datafusion_context.sql(SYS_INVOCATION_VIEW).await?;
 
         Ok(())

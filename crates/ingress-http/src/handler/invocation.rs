@@ -13,6 +13,7 @@ use http::{Method, Request, Response};
 use http_body_util::{BodyExt, Full};
 use tracing::warn;
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_types::errors::GenericError;
 use restate_types::identifiers::IdempotencyId;
 use restate_types::invocation::InvocationQuery;
@@ -158,6 +159,9 @@ where
         self,
         invocation_query: InvocationQuery,
     ) -> Result<Response<Full<Bytes>>, HandlerError> {
+        // Attach blocks until the invocation produces its result, so count it as
+        // awaiting a result (released on drop). Powers `waiting_invocations`.
+        let _awaiting_result = runtime_metrics().ingress_awaiting_result();
         let response = match self
             .dispatcher
             .attach_invocation(invocation_query.clone())

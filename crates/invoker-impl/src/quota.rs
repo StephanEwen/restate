@@ -18,7 +18,9 @@ use std::{
 
 use metrics::{Counter, counter, gauge};
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_types::config::Configuration;
+use restate_types::identifiers::PartitionId;
 
 use crate::{
     InvokerId,
@@ -32,7 +34,7 @@ use crate::{
 /// so they can be passed around as a single unit.
 #[derive(Debug)]
 struct LimitedSlots {
-    available_slots: AtomicUsize,
+    available_slots: Arc<AtomicUsize>,
     released_counter: Counter,
 }
 
@@ -53,6 +55,7 @@ pub(super) struct InvokerConcurrencyQuota {
 impl InvokerConcurrencyQuota {
     pub(super) fn new(invoker_id: impl Into<InvokerId>, quota: Option<NonZeroUsize>) -> Self {
         let invoker_id = invoker_id.into();
+        let partition_id = PartitionId::from(invoker_id);
         let invoker_id = invoker_id.0.to_string();
         let inner = match quota {
             Some(available_slots) => {
@@ -71,9 +74,19 @@ impl InvokerConcurrencyQuota {
                 let acquired_counter = counter!(INVOKER_CONCURRENCY_SLOTS_ACQUIRED);
                 let released_counter = counter!(INVOKER_CONCURRENCY_SLOTS_RELEASED);
 
+                // Share the live available-slots atomic with the runtime-metrics
+                // registry so the `metrics_processor` table can report the
+                // available / used invoker concurrency slots for this partition.
+                let available = Arc::new(AtomicUsize::new(available_slots.get()));
+                runtime_metrics().set_invoker_slots(
+                    partition_id,
+                    Arc::clone(&available),
+                    available_slots.get() as u32,
+                );
+
                 InvokerConcurrencyQuotaInner::Limited {
                     slots: Arc::new(LimitedSlots {
-                        available_slots: AtomicUsize::new(available_slots.get()),
+                        available_slots: available,
                         released_counter,
                     }),
                     acquired_counter,

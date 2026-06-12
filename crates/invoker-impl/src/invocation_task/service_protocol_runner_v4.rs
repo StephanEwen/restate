@@ -11,6 +11,7 @@
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use prost::Message as ProstMessage;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_errors::warn_it;
 use restate_memory::{LocalMemoryLease, LocalMemoryPool, PinnableMemoryStream};
 use restate_service_client::{Endpoint, Method, Parts, Request};
@@ -97,6 +99,11 @@ pub struct ServiceProtocolRunner<'a, EE, Schemas> {
 
     // task state
     command_index: CommandIndex,
+
+    /// Ephemeral runtime metrics: request bytes sent to the service during this
+    /// attempt. Combined with the response bytes counted by `DecoderStream` and
+    /// flushed once at the end of `run` into this partition's invoker-byte counter.
+    bytes_sent_to_service: u64,
 }
 
 impl<'a, EE, Schemas> ServiceProtocolRunner<'a, EE, Schemas>
@@ -114,6 +121,7 @@ where
             service_protocol_version,
             encoder,
             command_index: 0,
+            bytes_sent_to_service: 0,
         }
     }
 
@@ -214,6 +222,17 @@ where
                 &mut attempt_span,
             )
             .await;
+
+        // Ephemeral runtime metrics: flush this attempt's invoker→service bytes
+        // (request frames sent + response bytes read so far) into the per-partition
+        // counter with a single relaxed add. Best-effort, off the per-frame path.
+        // Done before the drain below, which only consumes trailing bytes.
+        let total_bytes = self.bytes_sent_to_service + decoder_stream.inner().bytes_read();
+        if total_bytes > 0 {
+            runtime_metrics()
+                .invoker_bytes_counter(self.invocation_task.partition_id)
+                .fetch_add(total_bytes, Ordering::Relaxed);
+        }
 
         // After successful termination decoder should
         // not have any remaining buffer
@@ -796,6 +815,7 @@ where
     ) -> Result<(), InvokerError> {
         trace!(restate.protocol.message = ?msg, "Sending message");
         let buf = self.encoder.encode(msg);
+        self.bytes_sent_to_service += buf.len() as u64;
 
         if http_stream_tx.send(Ok(leased_frame(buf, lease))).is_err() {
             return Err(InvokerError::UnexpectedClosedRequestStream);
@@ -812,6 +832,7 @@ where
     ) -> Result<(), InvokerError> {
         trace!(restate.protocol.message = ?ty, "Sending message");
         let buf = self.encoder.encode_raw(ty, buf);
+        self.bytes_sent_to_service += buf.len() as u64;
 
         if http_stream_tx.send(Ok(leased_frame(buf, lease))).is_err() {
             return Err(InvokerError::UnexpectedClosedRequestStream);
@@ -1668,6 +1689,8 @@ pin_project_lite::pin_project! {
         #[pin]
         inner: S,
         decoder: Decoder,
+        // Ephemeral runtime metrics: cumulative response bytes read from the service.
+        bytes_read: u64,
     }
 }
 
@@ -1685,11 +1708,17 @@ impl<S> DecoderStream<S> {
                 message_size_warning,
                 message_size_limit,
             ),
+            bytes_read: 0,
         }
     }
 
     fn has_remaining(&self) -> bool {
         self.decoder.has_remaining()
+    }
+
+    /// Cumulative response bytes read from the service (ephemeral runtime metrics).
+    fn bytes_read(&self) -> u64 {
+        self.bytes_read
     }
 }
 
@@ -1712,6 +1741,7 @@ where
                             return Poll::Ready(Some(Ok(DecoderStreamItem::Parts(parts))));
                         }
                         ResponseChunk::Data(buf) => {
+                            *this.bytes_read += buf.len() as u64;
                             this.decoder.push(buf);
                         }
                     },

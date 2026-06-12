@@ -28,6 +28,7 @@ use tower_http::normalize_path::NormalizePathLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, info, info_span, instrument};
 
+use restate_core::runtime_metrics::runtime_metrics;
 use restate_core::{TaskCenter, TaskKind, cancellation_watcher};
 use restate_types::config::IngressOptions;
 use restate_types::errors::GenericError;
@@ -270,6 +271,9 @@ where
 
         // Spawn a tokio task to serve the connection
         TaskCenter::spawn(TaskKind::Ingress, "ingress", async move {
+            // Track the open-connection gauge for the `metrics_node` table.
+            runtime_metrics().inc_ingress_connections();
+            let _conn_guard = IngressConnectionGuard;
             let shutdown = cancellation_watcher();
             let mut auto_connection = auto::Builder::new(TaskCenterExecutor);
             if let Some(max_concurrent_streams) = http2_max_concurrent_streams {
@@ -297,6 +301,15 @@ where
         })?;
 
         Ok(())
+    }
+}
+
+/// Decrements the ingress open-connection gauge when a served connection ends.
+struct IngressConnectionGuard;
+
+impl Drop for IngressConnectionGuard {
+    fn drop(&mut self) {
+        runtime_metrics().dec_ingress_connections();
     }
 }
 
