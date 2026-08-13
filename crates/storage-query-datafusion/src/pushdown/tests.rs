@@ -80,6 +80,18 @@ async fn pushdown_with_fragment_executing_scanner() {
     let (plain_rows, plain_notes) = run(&engine, query).await;
     assert!(plain_notes.is_empty());
 
+    // without the hint the physical plan is untouched by the pushdown rule
+    let (plain_explain, explain_notes) = run(&engine, &format!("EXPLAIN {query}")).await;
+    assert!(
+        plain_explain.contains("PartitionedExecutionPlan"),
+        "hint-free plan must keep the plain scan: {plain_explain}"
+    );
+    assert!(
+        !plain_explain.contains("PartitionedFragmentExec"),
+        "hint-free plan must not be rewritten: {plain_explain}"
+    );
+    assert!(explain_notes.is_empty(), "got notes: {explain_notes:?}");
+
     let (pushed_rows, pushed_notes) = run(
         &engine,
         &format!(

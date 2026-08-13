@@ -356,6 +356,11 @@ mod test {
             let decoded =
                 RemoteQueryScannerOpen::decode(bytes.as_slice()).expect("new scanner must decode");
             assert_eq!(decoded, open);
+
+            // and in reverse: a fragment-free open from a new coordinator is
+            // byte-identical to the v1.7 encoding — queries that don't opt
+            // into pushdown leave the wire bytes unchanged.
+            assert_eq!(open.encode_fast().into_vec(), bytes);
         }
 
         #[test]

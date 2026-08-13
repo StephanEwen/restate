@@ -31,6 +31,7 @@ and executed on the node hosting the partition. Only the fragment's output
 | [03-wire-protocol.md](03-wire-protocol.md) | 3 | Remote scanner wire-protocol extension for fragments + version compatibility tests |
 | [04-fragment-pushdown.md](04-fragment-pushdown.md) | 4 | Fragment pushdown for predicates and projections: scanner-side execution, optimizer rule, fallback path |
 | [05-aggregation-pushdown.md](05-aggregation-pushdown.md) | 5 | Fragment pushdown for partial aggregation and plain GROUP BY |
+| [06-no-pushdown-invariance.md](06-no-pushdown-invariance.md) | — | Verification that queries which don't enable pushdown are unaffected |
 
 ## Core invariants
 
