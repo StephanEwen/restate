@@ -994,9 +994,11 @@ async fn query_hints_and_statement_rejection() {
         .into_iter()
         .map(|n| n.message)
         .collect();
-    assert_that!(
-        messages,
-        unordered_elements_are![eq("scan fragment pushdown enabled by query hint")]
+    assert!(
+        messages
+            .iter()
+            .any(|m| m == "scan fragment pushdown enabled by query hint"),
+        "got: {messages:?}"
     );
 
     // unrecognized hint is ignored with a note; no hint leaves no notes

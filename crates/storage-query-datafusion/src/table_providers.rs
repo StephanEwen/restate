@@ -90,8 +90,8 @@ impl<T, S> PartitionedTableProvider<T, S> {
 }
 
 #[derive(Debug, Clone)]
-struct LogicalPartition {
-    physical_partitions: Vec<(PartitionId, Partition)>,
+pub(crate) struct LogicalPartition {
+    pub(crate) physical_partitions: Vec<(PartitionId, Partition)>,
 }
 
 impl LogicalPartition {
@@ -286,7 +286,7 @@ where
 }
 
 #[derive(Debug, Clone)]
-struct PartitionedExecutionPlan<T> {
+pub(crate) struct PartitionedExecutionPlan<T> {
     logical_partitions: Vec<LogicalPartition>,
     projected_schema: SchemaRef,
     limit: Option<usize>,
@@ -295,6 +295,28 @@ struct PartitionedExecutionPlan<T> {
     plan: Arc<PlanProperties>,
     statistics: Arc<Statistics>,
     metrics: ExecutionPlanMetricsSet,
+}
+
+impl<T> PartitionedExecutionPlan<T> {
+    pub(crate) fn logical_partitions(&self) -> &[LogicalPartition] {
+        &self.logical_partitions
+    }
+
+    pub(crate) fn projected_schema(&self) -> &SchemaRef {
+        &self.projected_schema
+    }
+
+    pub(crate) fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    pub(crate) fn predicate(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        self.predicate.as_ref()
+    }
+
+    pub(crate) fn scanner(&self) -> &T {
+        &self.scanner
+    }
 }
 
 impl<T> ExecutionPlan for PartitionedExecutionPlan<T>

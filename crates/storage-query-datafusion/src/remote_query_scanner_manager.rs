@@ -29,9 +29,7 @@ use restate_types::identifiers::PartitionId;
 use restate_types::net::remote_query_scanner::{RemoteQueryScannerOpen, ScannerId};
 use restate_types::sharding::KeyRange;
 
-use crate::remote_query_scanner_client::{
-    RemoteScanner, RemoteScannerService, remote_scan_as_datafusion_stream,
-};
+use crate::remote_query_scanner_client::{RemoteScannerService, remote_scan_as_datafusion_stream};
 use crate::table_providers::{Scan, ScanPartition};
 
 // A global scanner sequence generate shared across all RemoteScannerManager
@@ -142,7 +140,7 @@ impl RemoteScannerService for NoopRemoteScanner {
         &self,
         _peer: NodeId,
         _req: RemoteQueryScannerOpen,
-    ) -> Result<RemoteScanner, DataFusionError> {
+    ) -> Result<Box<dyn crate::remote_query_scanner_client::OpenedScanner>, DataFusionError> {
         Err(DataFusionError::External(
             anyhow!("remote scanner is not available in local-only mode").into(),
         ))
@@ -249,6 +247,14 @@ impl RemotePartitionsScanner {
             manager,
             table_name: table.into(),
         }
+    }
+
+    pub(crate) fn manager(&self) -> &RemoteScannerManager {
+        &self.manager
+    }
+
+    pub(crate) fn table_name(&self) -> &str {
+        &self.table_name
     }
 }
 

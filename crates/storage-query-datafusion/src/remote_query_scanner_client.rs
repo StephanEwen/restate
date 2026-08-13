@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_expr_common::physical_expr::snapshot_generation;
@@ -32,6 +33,24 @@ use restate_types::net::remote_query_scanner::{
 use restate_types::sharding::KeyRange;
 
 use crate::{decode_record_batch, encode_expr, encode_schema};
+
+/// An opened remote scanner, produced by [`RemoteScannerService::open`].
+/// Abstracts over the network-backed [`RemoteScanner`] so tests can provide
+/// in-memory implementations.
+#[async_trait]
+pub trait OpenedScanner: Send + Debug {
+    /// See [`RemoteScanner::fragment_applied`].
+    fn fragment_applied(&self) -> bool;
+
+    async fn next_batch(
+        &mut self,
+        next_predicate: Option<RemoteQueryScannerPredicate>,
+    ) -> Result<RemoteQueryScannerNextResult, DataFusionError>;
+
+    /// Disarms auto-close-on-drop (e.g. after the server reported the scanner
+    /// as finished or gone).
+    fn forget(self: Box<Self>);
+}
 
 #[derive(derive_more::Debug)]
 pub struct RemoteScanner {
@@ -101,6 +120,24 @@ impl RemoteScanner {
     }
 }
 
+#[async_trait]
+impl OpenedScanner for RemoteScanner {
+    fn fragment_applied(&self) -> bool {
+        self.fragment_applied
+    }
+
+    async fn next_batch(
+        &mut self,
+        next_predicate: Option<RemoteQueryScannerPredicate>,
+    ) -> Result<RemoteQueryScannerNextResult, DataFusionError> {
+        RemoteScanner::next_batch(self, next_predicate).await
+    }
+
+    fn forget(self: Box<Self>) {
+        (*self).forget();
+    }
+}
+
 impl Drop for RemoteScanner {
     fn drop(&mut self) {
         let scanner_id = self.scanner_id;
@@ -135,7 +172,7 @@ pub trait RemoteScannerService: Send + Sync + Debug + 'static {
         &self,
         peer: NodeId,
         req: RemoteQueryScannerOpen,
-    ) -> Result<RemoteScanner, DataFusionError>;
+    ) -> Result<Box<dyn OpenedScanner>, DataFusionError>;
 }
 
 // ----- service proxy -----
@@ -247,6 +284,72 @@ pub fn remote_scan_as_datafusion_stream(
     builder.build()
 }
 
+/// Turns an already-opened scanner into a record batch stream of the given
+/// schema. Unlike [`remote_scan_as_datafusion_stream`] this performs no
+/// dynamic-predicate refresh; it is used by the scan-fragment paths, whose
+/// fragments are only built from static predicates.
+pub(crate) fn opened_scanner_stream(
+    scanner: Box<dyn OpenedScanner>,
+    schema: SchemaRef,
+) -> SendableRecordBatchStream {
+    let mut builder = RecordBatchReceiverStream::builder(schema.clone(), 1);
+    let tx = builder.tx();
+    builder.spawn(async move { drive_scanner(scanner, schema, tx).await });
+    builder.build()
+}
+
+/// Forwards batches from an opened scanner into `tx` until exhaustion,
+/// validating that the first batch matches the expected schema.
+pub(crate) async fn drive_scanner(
+    mut scanner: Box<dyn OpenedScanner>,
+    expected_schema: SchemaRef,
+    tx: tokio::sync::mpsc::Sender<datafusion::common::Result<RecordBatch>>,
+) -> Result<(), DataFusionError> {
+    let mut first = true;
+    loop {
+        let batch = match scanner.next_batch(None).await? {
+            RemoteQueryScannerNextResult::Unknown => {
+                return Err(DataFusionError::Internal(
+                    "Received unknown scanner result".to_owned(),
+                ));
+            }
+            RemoteQueryScannerNextResult::NextBatch(ScannerBatch { record_batch, .. }) => {
+                decode_record_batch(&record_batch)?
+            }
+            RemoteQueryScannerNextResult::Failure(ScannerFailure { message, .. }) => {
+                scanner.forget();
+                return Err(DataFusionError::Internal(message));
+            }
+            RemoteQueryScannerNextResult::NoMoreRecords(_) => {
+                scanner.forget();
+                return Ok(());
+            }
+            RemoteQueryScannerNextResult::NoSuchScanner(_) => {
+                scanner.forget();
+                return Err(DataFusionError::Internal(
+                    "No such scanner. It could have expired due to a long period of inactivity."
+                        .to_string(),
+                ));
+            }
+        };
+
+        if first {
+            first = false;
+            if batch.schema() != expected_schema {
+                return Err(DataFusionError::Internal(format!(
+                    "remote scanner returned batches with an unexpected schema: \
+                     expected {expected_schema}, got {}",
+                    batch.schema()
+                )));
+            }
+        }
+
+        if tx.send(Ok(batch)).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
 fn next_predicate(
     predicate_generation: &mut u64,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
@@ -300,7 +403,7 @@ impl<T: TransportConnect> RemoteScannerService for RemoteScannerServiceProxy<T> 
         &self,
         peer: NodeId,
         req: RemoteQueryScannerOpen,
-    ) -> Result<RemoteScanner, DataFusionError> {
+    ) -> Result<Box<dyn OpenedScanner>, DataFusionError> {
         let connection = self
             .networking
             .get_connection(peer, Swimlane::Datafusion)
@@ -344,7 +447,7 @@ impl<T: TransportConnect> RemoteScannerService for RemoteScannerServiceProxy<T> 
                     remote_scanner.forget();
                     remote_scanner = RemoteScanner::new(scanner_id, connection.clone())
                 }
-                Ok(remote_scanner)
+                Ok(Box::new(remote_scanner))
             }
             Ok(RemoteQueryScannerOpened::FragmentSuccess(opened)) => {
                 if remote_scanner.scanner_id != opened.scanner_id {
@@ -352,7 +455,7 @@ impl<T: TransportConnect> RemoteScannerService for RemoteScannerServiceProxy<T> 
                     remote_scanner = RemoteScanner::new(opened.scanner_id, connection.clone())
                 }
                 remote_scanner.fragment_applied = opened.fragment_applied;
-                Ok(remote_scanner)
+                Ok(Box::new(remote_scanner))
             }
             Ok(RemoteQueryScannerOpened::Failure) => {
                 remote_scanner.forget();

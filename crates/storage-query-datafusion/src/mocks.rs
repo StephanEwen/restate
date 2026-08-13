@@ -43,7 +43,7 @@ use restate_worker_api::{SchedulerStatusEntry, UserLimitCounterEntry};
 
 use super::context::QueryContext;
 use crate::context::{PartitionLeaderStatusHandle, SelectPartitions};
-use crate::remote_query_scanner_client::{RemoteScanner, RemoteScannerService};
+use crate::remote_query_scanner_client::{OpenedScanner, RemoteScannerService};
 use crate::remote_query_scanner_manager::{
     PartitionLocation, PartitionLocator, RemoteScannerManager,
 };
@@ -162,7 +162,11 @@ impl SelectPartitions for MockPartitionSelector {
 }
 
 #[allow(dead_code)]
-pub(crate) struct MockQueryEngine(Arc<PartitionStoreManager>, PartitionStore, QueryContext);
+pub(crate) struct MockQueryEngine {
+    manager: Arc<PartitionStoreManager>,
+    stores: Vec<PartitionStore>,
+    query_context: QueryContext,
+}
 
 #[derive(Debug)]
 struct NoopSvc;
@@ -173,7 +177,7 @@ impl RemoteScannerService for NoopSvc {
         &self,
         _peer: NodeId,
         _req: RemoteQueryScannerOpen,
-    ) -> Result<RemoteScanner, DataFusionError> {
+    ) -> Result<Box<dyn OpenedScanner>, DataFusionError> {
         panic!("remote service should not be used")
     }
 }
@@ -186,6 +190,186 @@ impl PartitionLocator for AlwaysLocalPartitionLocator {
         _partition_id: PartitionId,
     ) -> anyhow::Result<PartitionLocation> {
         Ok(PartitionLocation::Local)
+    }
+}
+
+/// How the loopback "remote" scanner service behaves, simulating scanner
+/// nodes of different versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteScannerMode {
+    /// Simulates a pre-fragment scanner: the fragment field is ignored and a
+    /// plain scan is served (`fragment_applied = false`), like an old node
+    /// whose bilrost decoder skips the unknown field.
+    OldIgnoresFragments,
+    /// Simulates a fragment-capable scanner: decodes, validates, and executes
+    /// the fragment over the local scan, like the real `ScannerTask`.
+    ExecutesFragments,
+}
+
+/// In-memory `RemoteScannerService` that serves "remote" partitions from the
+/// local partition store, exercising the real fragment decode/bind/execute
+/// path and the real Arrow IPC batch encoding.
+#[derive(Debug)]
+pub(crate) struct LoopbackSvc {
+    mode: RemoteScannerMode,
+    // set after the manager/context exist (they depend on this service)
+    wired: std::sync::OnceLock<(
+        RemoteScannerManager,
+        Arc<datafusion::execution::TaskContext>,
+    )>,
+}
+
+impl LoopbackSvc {
+    fn new(mode: RemoteScannerMode) -> Self {
+        Self {
+            mode,
+            wired: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+struct LoopbackScanner {
+    fragment_applied: bool,
+    stream: datafusion::execution::SendableRecordBatchStream,
+}
+
+impl Debug for LoopbackScanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoopbackScanner")
+            .field("fragment_applied", &self.fragment_applied)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl OpenedScanner for LoopbackScanner {
+    fn fragment_applied(&self) -> bool {
+        self.fragment_applied
+    }
+
+    async fn next_batch(
+        &mut self,
+        _next_predicate: Option<
+            restate_types::net::remote_query_scanner::RemoteQueryScannerPredicate,
+        >,
+    ) -> Result<
+        restate_types::net::remote_query_scanner::RemoteQueryScannerNextResult,
+        DataFusionError,
+    > {
+        use futures::StreamExt;
+        use restate_types::net::remote_query_scanner::{
+            RemoteQueryScannerNextResult, ScannerBatch, ScannerFailure, ScannerId,
+        };
+        let scanner_id = ScannerId(restate_types::GenerationalNodeId::new(0, 0), 0);
+        match self.stream.next().await {
+            Some(Ok(batch)) => Ok(RemoteQueryScannerNextResult::NextBatch(ScannerBatch {
+                scanner_id,
+                record_batch: crate::encode_record_batch(&self.stream.schema(), batch)?,
+            })),
+            Some(Err(e)) => Ok(RemoteQueryScannerNextResult::Failure(ScannerFailure {
+                scanner_id,
+                message: e.to_string(),
+            })),
+            None => Ok(RemoteQueryScannerNextResult::NoMoreRecords(scanner_id)),
+        }
+    }
+
+    fn forget(self: Box<Self>) {}
+}
+
+#[async_trait]
+impl RemoteScannerService for LoopbackSvc {
+    async fn open(
+        &self,
+        _peer: NodeId,
+        req: RemoteQueryScannerOpen,
+    ) -> Result<Box<dyn OpenedScanner>, DataFusionError> {
+        use datafusion::physical_plan::metrics::Time;
+
+        let (manager, task_ctx) = self.wired.get().expect("LoopbackSvc must be wired");
+        let schema = Arc::new(
+            crate::decode_schema(&req.projection_schema_bytes)
+                .map_err(|e| DataFusionError::External(e.into()))?,
+        );
+        let predicate = req
+            .predicate
+            .as_ref()
+            .map(|p| crate::decode_expr(task_ctx, &schema, &p.serialized_physical_expression))
+            .transpose()?;
+        let scanner = manager
+            .local_partition_scanner(&req.table)
+            .expect("table scanner registered");
+        let raw_scan = || {
+            scanner
+                .scan_partition(
+                    req.partition_id,
+                    req.range,
+                    schema.clone(),
+                    predicate.clone(),
+                    usize::try_from(req.batch_size).unwrap(),
+                    req.limit.map(|l| usize::try_from(l).unwrap()),
+                    Time::new(),
+                )
+                .map_err(|e| DataFusionError::External(e.into()))
+        };
+
+        match (&self.mode, &req.fragment) {
+            (RemoteScannerMode::OldIgnoresFragments, _) | (_, None) => {
+                Ok(Box::new(LoopbackScanner {
+                    fragment_applied: false,
+                    stream: raw_scan()?,
+                }))
+            }
+            (RemoteScannerMode::ExecutesFragments, Some(fragment)) => {
+                // the same steps the real ScannerTask performs
+                let applied = crate::pushdown::fragment::decode_fragment(fragment, task_ctx)
+                    .map_err(|e| DataFusionError::External(e.into()))
+                    .and_then(|plan| {
+                        let bound =
+                            crate::pushdown::fragment::bind_fragment_leaf(&plan, raw_scan()?)?;
+                        bound.execute(0, task_ctx.clone())
+                    });
+                match applied {
+                    Ok(stream) => Ok(Box::new(LoopbackScanner {
+                        fragment_applied: true,
+                        stream,
+                    })),
+                    Err(_) => Ok(Box::new(LoopbackScanner {
+                        fragment_applied: false,
+                        stream: raw_scan()?,
+                    })),
+                }
+            }
+        }
+    }
+}
+
+/// Locator sending the first partition to the local node and everything else
+/// to a fake remote node served by [`LoopbackSvc`].
+struct FirstPartitionLocalLocator;
+
+impl PartitionLocator for FirstPartitionLocalLocator {
+    fn get_partition_target_node(
+        &self,
+        partition_id: PartitionId,
+    ) -> anyhow::Result<PartitionLocation> {
+        if partition_id == PartitionId::MIN {
+            Ok(PartitionLocation::Local)
+        } else {
+            Ok(PartitionLocation::Remote {
+                node_id: NodeId::new_generational(2, 1),
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MockMultiPartitionSelector(Vec<(PartitionId, Partition)>);
+
+#[async_trait]
+impl SelectPartitions for MockMultiPartitionSelector {
+    async fn get_live_partitions(&self) -> Result<Vec<(PartitionId, Partition)>, GenericError> {
+        Ok(self.0.clone())
     }
 }
 
@@ -214,10 +398,10 @@ impl MockQueryEngine {
             .unwrap();
 
         // Matches MockPartitionSelector's single partition
-        Self(
-            manager.clone(),
-            partition_store,
-            QueryContext::with_user_tables(
+        Self {
+            manager: manager.clone(),
+            stores: vec![partition_store],
+            query_context: QueryContext::with_user_tables(
                 &QueryEngineOptions::default(),
                 MockPartitionSelector,
                 manager,
@@ -236,22 +420,104 @@ impl MockQueryEngine {
             )
             .await
             .unwrap(),
-        )
+        }
     }
 
     pub async fn create() -> Self {
         Self::create_with(MockStatusHandle::default(), MockSchemas::default()).await
     }
 
+    /// Creates an engine with two partitions splitting the key space: the
+    /// first is local, the second is "remote", served by a [`LoopbackSvc`]
+    /// in the given mode. Exercises the distributed scan paths (fragment
+    /// pushdown and fallback) without networking.
+    pub async fn create_distributed(mode: RemoteScannerMode) -> Self {
+        use restate_types::identifiers::PartitionKey;
+
+        // Provides Metadata with my_node_id set, needed for scanner-id
+        // allocation on the "coordinator".
+        let env = restate_core::TestCoreEnv::create_with_single_node(1, 1).await;
+
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true)
+            .await
+            .expect("DB creation succeeds");
+
+        let mid = PartitionKey::MAX / 2;
+        let partitions = vec![
+            (
+                PartitionId::MIN,
+                Partition::new(PartitionId::MIN, KeyRange::new(PartitionKey::MIN, mid)),
+            ),
+            (
+                PartitionId::from(1),
+                Partition::new(
+                    PartitionId::from(1),
+                    KeyRange::new(mid + 1, PartitionKey::MAX),
+                ),
+            ),
+        ];
+
+        let mut stores = Vec::new();
+        for (_, partition) in &partitions {
+            stores.push(manager.open(partition, None).await.unwrap());
+        }
+
+        let svc = Arc::new(LoopbackSvc::new(mode));
+        let remote_scanner_manager = RemoteScannerManager::new(
+            svc.clone(),
+            Arc::new(FirstPartitionLocalLocator) as Arc<dyn PartitionLocator>,
+            env.metadata.clone(),
+        );
+
+        let mut options = QueryEngineOptions::default();
+        // one datafusion partition per restate partition: keeps the plan free
+        // of round-robin repartitions between the scan and the operators
+        // above it, which would otherwise break the pushdown chain
+        options.datafusion_options.insert(
+            "datafusion.execution.target_partitions".to_owned(),
+            "2".to_owned(),
+        );
+
+        let query_context = QueryContext::with_user_tables(
+            &options,
+            MockMultiPartitionSelector(partitions),
+            manager.clone(),
+            Some(MockStatusHandle::default()),
+            Live::from_value(MockSchemas::default()),
+            remote_scanner_manager.clone(),
+            MetadataStoreClient::new_in_memory(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        svc.wired
+            .set((remote_scanner_manager, query_context.task_ctx()))
+            .expect("wired once");
+
+        Self {
+            manager,
+            stores,
+            query_context,
+        }
+    }
+
     pub fn partition_store(&mut self) -> &mut PartitionStore {
-        &mut self.1
+        &mut self.stores[0]
+    }
+
+    /// The store of the n-th partition (see `create_distributed`).
+    #[allow(dead_code)]
+    pub fn partition_store_at(&mut self, idx: usize) -> &mut PartitionStore {
+        &mut self.stores[idx]
     }
 
     pub async fn execute(
         &self,
         sql: impl AsRef<str> + Send,
     ) -> Result<crate::context::QueryResult, crate::context::QueryError> {
-        self.2.execute(sql.as_ref()).await
+        self.query_context.execute(sql.as_ref()).await
     }
 }
 

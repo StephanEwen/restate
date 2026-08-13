@@ -638,6 +638,9 @@ impl QueryContext {
             .with_config(session_config)
             .with_runtime_env(runtime)
             .with_default_features()
+            // appended after the default rules: runs last, sees the final
+            // plan shape, and is a no-op unless restate.pushdown_enabled
+            .with_physical_optimizer_rule(Arc::new(crate::pushdown::PushScanFragment))
             .build();
 
         let mut ctx = SessionContext::new_with_state(state);

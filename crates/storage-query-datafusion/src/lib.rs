@@ -33,6 +33,7 @@ mod partition_replica_set;
 mod partition_state;
 mod partition_store_scanner;
 mod promise;
+mod pushdown;
 pub mod query_options;
 mod rules;
 mod scanner_task;

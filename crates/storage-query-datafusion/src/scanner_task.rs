@@ -30,11 +30,24 @@ use restate_types::net::remote_query_scanner::{
 };
 
 use crate::context::QueryContext;
+use crate::pushdown::fragment::{bind_fragment_leaf, decode_fragment};
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::remote_query_scanner_server::ScannerMap;
 use crate::{decode_expr, decode_schema, encode_record_batch};
 
 const SCANNER_EXPIRATION: Duration = Duration::from_secs(60);
+
+/// Decodes, validates, and executes a scan fragment over a fresh raw scan.
+/// Any error means the caller serves a plain scan instead.
+fn apply_fragment(
+    fragment: &restate_types::net::remote_query_scanner::RemoteQueryScannerFragment,
+    raw_scan: &impl Fn() -> anyhow::Result<SendableRecordBatchStream>,
+    ctx: &Arc<TaskContext>,
+) -> anyhow::Result<SendableRecordBatchStream> {
+    let plan = decode_fragment(fragment, ctx)?;
+    let bound = bind_fragment_leaf(&plan, raw_scan()?)?;
+    Ok(bound.execute(0, ctx.clone())?)
+}
 
 pub(crate) struct NextRequest {
     pub reciprocal: Reciprocal<Oneshot<RemoteQueryScannerNextResult>>,
@@ -86,19 +99,40 @@ impl ScannerTask {
             .as_ref()
             .map(|pred| Arc::new(DynamicFilterPhysicalExpr::new(Vec::new(), Arc::clone(pred))));
 
-        let stream = scanner.scan_partition(
-            request.partition_id,
-            request.range,
-            schema.clone(),
-            dynamic_filter
-                .as_ref()
-                .map(|filter| filter.clone() as Arc<dyn PhysicalExpr>),
-            usize::try_from(request.batch_size).expect("batch_size to fit in a usize"),
-            request
-                .limit
-                .map(|limit| usize::try_from(limit).expect("limit to fit in a usize")),
-            Time::new(),
-        )?;
+        // The raw partition scan; repeatable so a failed fragment application
+        // can fall back to a fresh plain scan.
+        let raw_scan = || {
+            scanner.scan_partition(
+                request.partition_id,
+                request.range,
+                schema.clone(),
+                dynamic_filter
+                    .as_ref()
+                    .map(|filter| filter.clone() as Arc<dyn PhysicalExpr>),
+                usize::try_from(request.batch_size).expect("batch_size to fit in a usize"),
+                request
+                    .limit
+                    .map(|limit| usize::try_from(limit).expect("limit to fit in a usize")),
+                Time::new(),
+            )
+        };
+
+        let (stream, fragment_applied) = match &request.fragment {
+            None => (raw_scan()?, false),
+            Some(fragment) => match apply_fragment(fragment, &raw_scan, &ctx) {
+                Ok(stream) => (stream, true),
+                Err(e) => {
+                    // any fragment problem degrades to a plain scan; the
+                    // caller sees fragment_applied=false and executes the
+                    // fragment itself
+                    debug!(
+                        "Serving a plain scan for {scanner_id} instead of applying the scan \
+                         fragment: {e:#}"
+                    );
+                    (raw_scan()?, false)
+                }
+            },
+        };
 
         let (tx, rx) = mpsc::unbounded_channel();
         let mut task = Self {
@@ -119,10 +153,7 @@ impl ScannerTask {
             task.run().await
         })?;
 
-        // Fragment execution lands in a follow-up: for now fragments are
-        // never applied and the task serves the plain scan, which is exactly
-        // what fragment-aware callers fall back to.
-        Ok(false)
+        Ok(fragment_applied)
     }
 
     async fn run(&mut self) {
