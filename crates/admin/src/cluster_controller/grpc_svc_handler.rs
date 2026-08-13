@@ -437,6 +437,7 @@ impl ClusterCtrlSvc for ClusterCtrlSvcHandler {
         let data_stream = WriteRecordBatchStream::<StreamWriter<Vec<u8>>>::new(
             query_result.stream,
             request.query,
+            query_result.notes,
         )
         .map_err(datafusion_error_to_status)?
         .map(|item| {

@@ -31,6 +31,7 @@ use serde::Serialize;
 
 use restate_admin_rest_model::query::QueryRequest;
 use restate_core::network::TransportConnect;
+use restate_storage_query_datafusion::notes::{QueryNote, QueryNotes};
 use restate_types::invocation::client::InvocationClient;
 use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
 
@@ -38,6 +39,36 @@ use crate::query_utils::{RecordBatchWriter, WriteRecordBatchStream};
 use crate::state::AdminServiceState;
 
 const RETRY_AFTER_HEADER: &str = "Retry-After";
+
+/// Response header carrying the informational query notes that are known when
+/// the response starts streaming (i.e. planning-time notes). Notes emitted
+/// while the result streams (e.g. per-partition fallback events) are only
+/// present in the JSON body's `notes` key, which is written when the stream
+/// finishes.
+const QUERY_NOTES_HEADER: &str = "x-restate-query-notes";
+
+/// Serialized form of a query note, both in the notes header and in the JSON
+/// response body's `notes` key.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct QueryNoteBody {
+    message: String,
+}
+
+impl From<QueryNote> for QueryNoteBody {
+    fn from(note: QueryNote) -> Self {
+        Self {
+            message: note.message,
+        }
+    }
+}
+
+fn serialize_notes(notes: &QueryNotes) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+    let notes: Vec<QueryNoteBody> = notes.snapshot().into_iter().map(Into::into).collect();
+    serde_json::to_string(&notes).ok()
+}
 
 /// Error response for query endpoint.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -133,18 +164,24 @@ where
     };
 
     let query_result = query_context.execute(&payload.query).await?;
+    let notes = query_result.notes.clone();
 
     let (result_stream, content_type) = match headers.get(http::header::ACCEPT) {
         Some(v) if v == HeaderValue::from_static("application/json") => (
-            WriteRecordBatchStream::<JsonWriter>::new(query_result.stream, payload.query)?
-                .map_ok(Frame::data)
-                .left_stream(),
+            WriteRecordBatchStream::<JsonWriter>::new(
+                query_result.stream,
+                payload.query,
+                notes.clone(),
+            )?
+            .map_ok(Frame::data)
+            .left_stream(),
             "application/json",
         ),
         _ => (
             WriteRecordBatchStream::<StreamWriter<Vec<u8>>>::new(
                 query_result.stream,
                 payload.query,
+                notes.clone(),
             )?
             .map_ok(Frame::data)
             .right_stream(),
@@ -160,8 +197,17 @@ where
         return Err(err.into());
     }
 
-    Ok(Response::builder()
-        .header(http::header::CONTENT_TYPE, content_type)
+    let mut response = Response::builder().header(http::header::CONTENT_TYPE, content_type);
+
+    // Notes known at this point (planning-time notes) travel as a header; the
+    // JSON body additionally carries the complete set once the stream ends.
+    if let Some(header_value) =
+        serialize_notes(&notes).and_then(|serialized| HeaderValue::from_str(&serialized).ok())
+    {
+        response = response.header(QUERY_NOTES_HEADER, header_value);
+    }
+
+    Ok(response
         .body(StreamBody::new(result_stream))
         .expect("content-type header is correct")
         .into_response())
@@ -197,17 +243,19 @@ impl Write for LockWriter {
 pub(crate) struct JsonWriter {
     json_writer: datafusion::arrow::json::Writer<LockWriter, JsonArray>,
     lock_writer: LockWriter,
+    notes: QueryNotes,
     finished: bool,
 }
 
 impl RecordBatchWriter for JsonWriter {
-    fn new(_schema: &Schema) -> Result<Self, DataFusionError> {
+    fn new(_schema: &Schema, notes: QueryNotes) -> Result<Self, DataFusionError> {
         let mut lock_writer = LockWriter::new();
         // we write out under 'rows' key so that we may add extra keys later (eg 'schema')
         lock_writer.write_all(br#"{"rows":"#)?;
         Ok(Self {
             json_writer: datafusion::arrow::json::Writer::new(lock_writer.clone()),
             lock_writer,
+            notes,
             finished: false,
         })
     }
@@ -222,8 +270,70 @@ impl RecordBatchWriter for JsonWriter {
             self.finished = true;
 
             self.json_writer.finish()?;
+            // the stream has ended, so the note collector now holds the
+            // complete set of planning- and execution-time notes.
+            if let Some(notes) = serialize_notes(&self.notes) {
+                self.lock_writer.write_all(br#","notes":"#)?;
+                self.lock_writer.write_all(notes.as_bytes())?;
+            }
             self.lock_writer.write_all(b"}")?;
         }
         Ok(Bytes::from(self.lock_writer.take()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::UInt64Array;
+    use datafusion::arrow::datatypes::{DataType, Field};
+
+    use super::*;
+
+    fn write_all(writer: &mut JsonWriter, batches: &[RecordBatch]) -> String {
+        let mut out = Vec::new();
+        for batch in batches {
+            out.extend_from_slice(&writer.write(batch).unwrap());
+        }
+        out.extend_from_slice(&writer.finish().unwrap());
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn json_writer_appends_notes_and_stays_valid_json() {
+        let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::UInt64, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt64Array::from(vec![7]))])
+                .unwrap();
+
+        // with notes, including one added between write and finish (execution-time note)
+        let notes = QueryNotes::default();
+        notes.add("planning note");
+        let mut writer = JsonWriter::new(&schema, notes.clone()).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&writer.write(&batch).unwrap());
+        notes.add("execution note");
+        out.extend_from_slice(&writer.finish().unwrap());
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out).expect("body must be valid JSON");
+        assert_eq!(parsed["rows"][0]["c"], 7);
+        assert_eq!(parsed["notes"][0]["message"], "planning note");
+        assert_eq!(parsed["notes"][1]["message"], "execution note");
+
+        // without notes the body has no "notes" key and stays backwards compatible
+        let mut writer = JsonWriter::new(&schema, QueryNotes::default()).unwrap();
+        let out = write_all(&mut writer, &[batch]);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["rows"][0]["c"], 7);
+        assert!(parsed.get("notes").is_none());
+
+        // empty result set with notes
+        let notes = QueryNotes::default();
+        notes.add("only note");
+        let mut writer = JsonWriter::new(&schema, notes).unwrap();
+        let out = write_all(&mut writer, &[]);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["notes"][0]["message"], "only note");
     }
 }

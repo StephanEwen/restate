@@ -47,6 +47,7 @@ use restate_worker_api::{SchedulerStatusEntry, UserLimitCounterEntry};
 
 use crate::empty_invoker_status_handle::EmptyInvokerStatusHandle;
 use crate::node_fan_out::NodeWarnings;
+use crate::notes::QueryNotes;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 
 type RateLimiter = gardal::SharedTokenBucket<gardal::TokioClock>;
@@ -659,6 +660,10 @@ impl QueryContext {
             limiter.try_consume_one()?;
         }
 
+        // Per-query note collector; handles are threaded into planning and
+        // execution structures so both can attach notes for the client.
+        let notes = QueryNotes::default();
+
         let state = self.datafusion_context.state();
         let statement = state.sql_to_statement(sql, &datafusion::config::Dialect::PostgreSQL)?;
         let plan = state.statement_to_plan(statement).await?;
@@ -676,6 +681,7 @@ impl QueryContext {
         Ok(QueryResult {
             stream,
             node_warnings,
+            notes,
         })
     }
 
@@ -690,11 +696,16 @@ impl AsRef<SessionContext> for QueryContext {
     }
 }
 
-/// Result of a SQL query execution, containing the record batch stream
-/// and any per-node warning collectors from fan-out execution plans.
+/// Result of a SQL query execution, containing the record batch stream,
+/// any per-node warning collectors from fan-out execution plans, and the
+/// note collector for informational planning/execution notes.
 pub struct QueryResult {
     pub stream: SendableRecordBatchStream,
     pub node_warnings: Vec<NodeWarnings>,
+    /// Informational notes attached during planning and execution. Notes may
+    /// still be added while the stream is being consumed; a complete snapshot
+    /// is only available once the stream has ended.
+    pub notes: QueryNotes,
 }
 
 /// Walks the physical plan tree and collects [`NodeWarnings`] handles from

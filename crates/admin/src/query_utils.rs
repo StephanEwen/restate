@@ -19,12 +19,16 @@ use datafusion::execution::SendableRecordBatchStream;
 use futures::{Stream, StreamExt, ready};
 use tracing::{Level, enabled, warn};
 
+use restate_storage_query_datafusion::notes::QueryNotes;
+
 pub trait RecordBatchWriter
 where
     Self: Sized,
 {
-    // Create the writer
-    fn new(schema: &Schema) -> Result<Self, DataFusionError>;
+    /// Create the writer. `notes` is the query's note collector; writers that
+    /// can represent notes in their output format (e.g. JSON) include a
+    /// snapshot of it when finishing the stream, others ignore it.
+    fn new(schema: &Schema, notes: QueryNotes) -> Result<Self, DataFusionError>;
 
     /// Write a single batch to the writer.
     fn write(&mut self, batch: &RecordBatch) -> Result<Bytes, DataFusionError>;
@@ -34,7 +38,7 @@ where
 }
 
 impl RecordBatchWriter for StreamWriter<Vec<u8>> {
-    fn new(schema: &Schema) -> Result<Self, DataFusionError> {
+    fn new(schema: &Schema, _notes: QueryNotes) -> Result<Self, DataFusionError> {
         Ok(Self::try_new(Vec::new(), schema)?)
     }
 
@@ -64,10 +68,11 @@ impl<W: RecordBatchWriter> WriteRecordBatchStream<W> {
     pub fn new(
         record_batch_stream: SendableRecordBatchStream,
         query: String,
+        notes: QueryNotes,
     ) -> Result<Self, DataFusionError> {
         Ok(WriteRecordBatchStream {
             done: false,
-            stream_writer: W::new(&record_batch_stream.schema())?,
+            stream_writer: W::new(&record_batch_stream.schema(), notes)?,
             record_batch_stream,
             query,
         })

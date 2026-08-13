@@ -26,6 +26,7 @@ mod log;
 pub mod loglet_worker;
 mod node;
 pub mod node_fan_out;
+pub mod notes;
 mod partition;
 mod partition_replica_set;
 mod partition_state;
