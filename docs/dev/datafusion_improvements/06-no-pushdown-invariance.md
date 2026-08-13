@@ -132,12 +132,28 @@ Covered by `json_writer_appends_notes_and_stays_valid_json`
 
 ## Deliberate or benign observable differences (hint-free queries too)
 
-1. **SQL statements are rejected** (`SET`, `PREPARE`, `EXECUTE`,
-   `DEALLOCATE`, transaction statements): `SQLOptions` now sets
-   `with_allow_statements(false)` (context.rs:658–661). Previously `SET`
-   mutated the *shared node-wide* session state — closing this loophole is
-   a prerequisite of per-query options and is release-noted as a breaking
-   change (`release-notes/unreleased/query-engine-reject-set-statements.md`).
+1. **SQL statements are rejected** (`SET`, `RESET`, `PREPARE`, `EXECUTE`,
+   `DEALLOCATE`): `SQLOptions` now sets `with_allow_statements(false)`
+   (context.rs:658–661). These were previously accepted *and functional*,
+   with node-wide effect, because the old path executed them through the
+   shared context's `execute_logical_plan` (DataFusion 54,
+   `execution/context/mod.rs`):
+   - `SET` → `set_variable` → `self.state.write().config_mut()
+     .options_mut().set(..)` (mod.rs:1124–1125): the mutation landed in the
+     shared state that every later query cloned from, so the changed option
+     was genuinely **used** by all subsequent queries on that node until
+     restart — not merely kept and never evaluated.
+   - `PREPARE` optimized and stored the plan in the shared state
+     (`store_prepared`, mod.rs:1573–1576; duplicate names rejected,
+     `session_state.rs:990–996`); `EXECUTE` looked it up and ran it with
+     literal parameters (`execute_prepared`, mod.rs:1534–1540);
+     `DEALLOCATE` removed it. So `PREPARE`/`EXECUTE` really worked — but
+     only against the same node, with one prepared-statement namespace
+     shared across all API clients of that node.
+
+   Closing this shared-state loophole is a prerequisite of per-query
+   options and is release-noted as a breaking change
+   (`release-notes/unreleased/query-engine-reject-set-statements.md`).
    Plain `SELECT`/`EXPLAIN` queries are unaffected.
 2. **`information_schema.df_settings` gains one row**:
    `restate.pushdown_enabled` appears because config-extension entries are
