@@ -46,8 +46,10 @@ use restate_worker_api::invoker::StatusHandle;
 use restate_worker_api::{SchedulerStatusEntry, UserLimitCounterEntry};
 
 use crate::empty_invoker_status_handle::EmptyInvokerStatusHandle;
+use crate::hints;
 use crate::node_fan_out::NodeWarnings;
 use crate::notes::QueryNotes;
+use crate::query_options::RestateQueryOptions;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 
 type RateLimiter = gardal::SharedTokenBucket<gardal::TokioClock>;
@@ -612,7 +614,10 @@ impl QueryContext {
         //
         // build the session
         //
-        let mut session_config = SessionConfig::new();
+        let mut session_config = SessionConfig::new()
+            // register the `restate.` config namespace before applying user
+            // overrides, so `restate.*` keys in `datafusion_options` resolve
+            .with_option_extension(RestateQueryOptions::default());
         if let Some(target_partitions) = default_parallelism {
             session_config = session_config.with_target_partitions(target_partitions);
         }
@@ -644,9 +649,13 @@ impl QueryContext {
             }
         };
 
+        // Statements (SET, PREPARE, ...) are rejected because executing e.g.
+        // `SET` would mutate the shared, node-wide session state and leak
+        // into all other queries.
         let sql_options = SQLOptions::new()
             .with_allow_ddl(false)
-            .with_allow_dml(false);
+            .with_allow_dml(false)
+            .with_allow_statements(false);
 
         Ok(Self {
             sql_options,
@@ -664,14 +673,43 @@ impl QueryContext {
         // execution structures so both can attach notes for the client.
         let notes = QueryNotes::default();
 
-        let state = self.datafusion_context.state();
+        // Plan on a per-query clone of the session state: hint-driven config
+        // changes below must not leak into the shared context.
+        let mut state = self.datafusion_context.state();
         let statement = state.sql_to_statement(sql, &datafusion::config::Dialect::PostgreSQL)?;
+
+        let mut pushdown_by_hint = false;
+        for hint in hints::statement_hints(&statement) {
+            if hints::is_enable_pushdown_hint(&hint) {
+                pushdown_by_hint = true;
+            } else {
+                notes.add(format!("ignoring unrecognized query hint: '{hint}'"));
+            }
+        }
+
+        {
+            let options = state
+                .config_mut()
+                .options_mut()
+                .extensions
+                .get_mut::<RestateQueryOptions>()
+                .expect("restate query options are registered at context creation");
+            options.notes = notes.clone();
+            if pushdown_by_hint {
+                options.pushdown_enabled = true;
+                notes.add("scan fragment pushdown enabled by query hint");
+            } else if options.pushdown_enabled {
+                notes.add("scan fragment pushdown enabled by configuration");
+            }
+        }
+        // re-snapshot the mutated config into ExecutionProps
+        state.mark_start_execution();
+
         let plan = state.statement_to_plan(statement).await?;
         self.sql_options.verify_plan(&plan)?;
-        let df = self.datafusion_context.execute_logical_plan(plan).await?;
 
-        let task_ctx = Arc::new(df.task_ctx());
-        let physical_plan = df.create_physical_plan().await?;
+        let task_ctx = Arc::new(TaskContext::from(&state));
+        let physical_plan = state.create_physical_plan(&plan).await?;
 
         // Collect NodeWarnings handles from any NodeFanOutExecutionPlan nodes
         // in the plan tree before execution begins.

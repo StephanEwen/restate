@@ -974,3 +974,57 @@ async fn query_state_with_service_key_filter() {
         row!(0, { "service_name" => LargeStringArray: eq("unscoped") })
     );
 }
+
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_hints_and_statement_rejection() {
+    let engine = MockQueryEngine::create().await;
+
+    // recognized hint enables pushdown and leaves a note
+    let result = engine
+        .execute("SELECT /*+ enable pushdown */ id FROM sys_journal LIMIT 1")
+        .await
+        .unwrap();
+    let _ = result
+        .stream
+        .collect::<Vec<datafusion::common::Result<RecordBatch>>>()
+        .await;
+    let messages: Vec<String> = result
+        .notes
+        .snapshot()
+        .into_iter()
+        .map(|n| n.message)
+        .collect();
+    assert_that!(
+        messages,
+        unordered_elements_are![eq("scan fragment pushdown enabled by query hint")]
+    );
+
+    // unrecognized hint is ignored with a note; no hint leaves no notes
+    let result = engine
+        .execute("SELECT /*+ frobnicate(3) */ id FROM sys_journal LIMIT 1")
+        .await
+        .unwrap();
+    let messages: Vec<String> = result
+        .notes
+        .snapshot()
+        .into_iter()
+        .map(|n| n.message)
+        .collect();
+    assert_that!(
+        messages,
+        unordered_elements_are![eq("ignoring unrecognized query hint: 'frobnicate(3)'")]
+    );
+    let result = engine
+        .execute("SELECT id FROM sys_journal LIMIT 1")
+        .await
+        .unwrap();
+    assert!(result.notes.is_empty());
+
+    // SET statements are rejected instead of mutating shared session state
+    let err = engine
+        .execute("SET datafusion.execution.batch_size = 1")
+        .await
+        .err()
+        .expect("SET must be rejected");
+    assert!(err.to_string().contains("Statement"), "unexpected: {err}");
+}
