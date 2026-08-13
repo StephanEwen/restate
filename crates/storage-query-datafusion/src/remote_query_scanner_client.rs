@@ -37,6 +37,7 @@ use crate::{decode_record_batch, encode_expr, encode_schema};
 pub struct RemoteScanner {
     scanner_id: ScannerId,
     connection: Option<Connection>,
+    fragment_applied: bool,
 }
 
 impl RemoteScanner {
@@ -49,7 +50,16 @@ impl RemoteScanner {
         Self {
             scanner_id,
             connection: Some(connection),
+            fragment_applied: false,
         }
+    }
+
+    /// Whether the server acknowledged applying the scan fragment shipped in
+    /// the open request. `false` for plain scans, for pre-v1.8 servers that
+    /// ignored the fragment field, and for servers that could not decode the
+    /// fragment — in all those cases the stream carries plain scan rows.
+    pub fn fragment_applied(&self) -> bool {
+        self.fragment_applied
     }
 
     async fn next_batch(
@@ -184,6 +194,7 @@ pub fn remote_scan_as_datafusion_stream(
             limit: limit.map(|limit| u64::try_from(limit).expect("limit to fit in a u64")),
             predicate: initial_predicate,
             batch_size: u64::try_from(batch_size).expect("batch_size to fit in a u64"),
+            fragment: None,
         };
 
         // RemoteScanner will auto close on drop. Please call forget() if you don't need this
@@ -333,6 +344,14 @@ impl<T: TransportConnect> RemoteScannerService for RemoteScannerServiceProxy<T> 
                     remote_scanner.forget();
                     remote_scanner = RemoteScanner::new(scanner_id, connection.clone())
                 }
+                Ok(remote_scanner)
+            }
+            Ok(RemoteQueryScannerOpened::FragmentSuccess(opened)) => {
+                if remote_scanner.scanner_id != opened.scanner_id {
+                    remote_scanner.forget();
+                    remote_scanner = RemoteScanner::new(opened.scanner_id, connection.clone())
+                }
+                remote_scanner.fragment_applied = opened.fragment_applied;
                 Ok(remote_scanner)
             }
             Ok(RemoteQueryScannerOpened::Failure) => {

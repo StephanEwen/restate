@@ -22,7 +22,7 @@ use restate_core::network::{
 use restate_core::{cancellation_watcher, my_node_id};
 use restate_types::net::RpcRequest;
 use restate_types::net::remote_query_scanner::{
-    RemoteDataFusionService, RemoteQueryScannerClose, RemoteQueryScannerClosed,
+    FragmentOpened, RemoteDataFusionService, RemoteQueryScannerClose, RemoteQueryScannerClosed,
     RemoteQueryScannerNext, RemoteQueryScannerNextResult, RemoteQueryScannerOpen,
     RemoteQueryScannerOpened, ScannerId,
 };
@@ -128,7 +128,8 @@ impl RemoteQueryScannerServer {
             return;
         }
 
-        if let Err(e) = ScannerTask::spawn(
+        let with_fragment = body.fragment.is_some();
+        let fragment_applied = match ScannerTask::spawn(
             scanner_id,
             query_context,
             remote_scanner_manager,
@@ -136,12 +137,25 @@ impl RemoteQueryScannerServer {
             scanners,
             body,
         ) {
-            warn!("Unable to create a scanner in partition {partition_id}:  {e}");
-            reciprocal.send(RemoteQueryScannerOpened::Failure);
-            return;
-        }
+            Ok(fragment_applied) => fragment_applied,
+            Err(e) => {
+                warn!("Unable to create a scanner in partition {partition_id}:  {e}");
+                reciprocal.send(RemoteQueryScannerOpened::Failure);
+                return;
+            }
+        };
 
-        reciprocal.send(RemoteQueryScannerOpened::Success { scanner_id });
+        // Only fragment-bearing requests may be answered with the
+        // FragmentSuccess variant: senders of fragment-free requests can
+        // predate it.
+        if with_fragment {
+            reciprocal.send(RemoteQueryScannerOpened::FragmentSuccess(FragmentOpened {
+                scanner_id,
+                fragment_applied,
+            }));
+        } else {
+            reciprocal.send(RemoteQueryScannerOpened::Success { scanner_id });
+        }
     }
 
     fn on_next(scanners: &ScannerMap, req: Incoming<Rpc<RemoteQueryScannerNext>>) {

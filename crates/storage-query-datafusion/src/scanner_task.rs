@@ -57,6 +57,10 @@ pub(crate) struct ScannerTask {
 
 impl ScannerTask {
     /// Spawns the scanner task and registers the scanner in the scanners map.
+    ///
+    /// Returns whether the scan fragment shipped in the request (if any) was
+    /// applied. When `false`, the task streams plain scan rows and the caller
+    /// executes the fragment itself.
     pub fn spawn(
         scanner_id: ScannerId,
         query_context: &QueryContext,
@@ -64,7 +68,7 @@ impl ScannerTask {
         peer: GenerationalNodeId,
         scanners: &Arc<ScannerMap>,
         request: RemoteQueryScannerOpen,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let scanner = remote_scanner_manager
             .local_partition_scanner(&request.table)
             .context("not registered scanner for a table")?;
@@ -115,7 +119,10 @@ impl ScannerTask {
             task.run().await
         })?;
 
-        Ok(())
+        // Fragment execution lands in a follow-up: for now fragments are
+        // never applied and the task serves the plain scan, which is exactly
+        // what fragment-aware callers fall back to.
+        Ok(false)
     }
 
     async fn run(&mut self) {

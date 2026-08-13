@@ -62,6 +62,20 @@ pub struct RemoteQueryScannerOpen {
     /// todo: make required in v1.8
     #[bilrost(tag(8))]
     pub scanner_id: Option<ScannerId>,
+    /// Optional physical plan fragment for the scanner to execute on top of
+    /// the partition scan (scan fragment pushdown). When set, a scanner that
+    /// supports the fragment's format version executes it and streams the
+    /// fragment's output batches instead of raw scan rows, acknowledging via
+    /// [`RemoteQueryScannerOpened::FragmentSuccess`]. Scanners that do not
+    /// understand this field (pre-v1.8) or do not support the version ignore
+    /// it and serve a plain scan; the caller detects this through the
+    /// [`RemoteQueryScannerOpened::Success`] reply (no fragment ack) and
+    /// executes the fragment itself over the returned rows.
+    ///
+    /// **Since v1.8**
+    #[bilrost(tag(9))]
+    #[serde(default)]
+    pub fragment: Option<RemoteQueryScannerFragment>,
 }
 
 fn default_batch_size() -> u64 {
@@ -75,6 +89,44 @@ pub struct RemoteQueryScannerPredicate {
     // see `encode_expr` / `decode_expr` in storage-query-datafusion/src/lib.rs
     #[bilrost(tag(1), encoding(plainbytes))]
     pub serialized_physical_expression: Vec<u8>,
+}
+
+/// A physical plan fragment to execute on the scanner, directly on top of the
+/// partition scan. See `RemoteQueryScannerOpen::fragment`.
+///
+/// **Since v1.8**
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, bilrost::Message)]
+pub struct RemoteQueryScannerFragment {
+    /// Version of the fragment encoding. Bumped on any change to the
+    /// fragment format, including DataFusion upgrades: `datafusion-proto`
+    /// does not guarantee plan compatibility across DataFusion versions, so
+    /// a scanner must only apply fragments whose version it matches exactly.
+    #[bilrost(1)]
+    pub version: u32,
+    /// `datafusion-proto` serialized `PhysicalPlanNode` with a Restate
+    /// extension codec for the scan leaf.
+    #[bilrost(tag(2), encoding(plainbytes))]
+    pub serialized_plan: Vec<u8>,
+    /// Arrow IPC schema of the fragment's output. The scanner must verify
+    /// its decoded fragment produces exactly this schema before applying it.
+    #[bilrost(tag(3), encoding(plainbytes))]
+    pub output_schema_bytes: Vec<u8>,
+}
+
+/// Reply payload acknowledging that the scanner understood a fragment-bearing
+/// open request. `fragment_applied` tells the caller whether batches will be
+/// fragment output (`true`) or plain scan rows (`false`, e.g. the scanner
+/// failed to decode the fragment or the format version did not match).
+///
+/// **Since v1.8**
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, bilrost::Message,
+)]
+pub struct FragmentOpened {
+    #[bilrost(1)]
+    pub scanner_id: ScannerId,
+    #[bilrost(2)]
+    pub fragment_applied: bool,
 }
 
 #[derive(
@@ -95,6 +147,14 @@ pub enum RemoteQueryScannerOpened {
         // It can be different from the client minted scanner-id in v1.7
         scanner_id: ScannerId,
     },
+    /// Reply to a fragment-bearing open request from a scanner that
+    /// understands fragments. Servers must only use this variant when the
+    /// request carried a fragment: callers that never send fragments
+    /// (pre-v1.8) never have to decode it.
+    ///
+    /// **Since v1.8**
+    #[bilrost(2)]
+    FragmentSuccess(FragmentOpened),
 }
 
 // ----- next batch -----
@@ -197,6 +257,148 @@ mod test {
         GenerationalNodeId,
         net::remote_query_scanner::{ScannerBatch, ScannerFailure, ScannerId},
     };
+
+    /// Wire-compatibility tests between the v1.7 message shapes (before the
+    /// scan-fragment extension) and the current ones, covering all four
+    /// old/new coordinator x old/new scanner combinations at message level.
+    mod fragment_wire_compat {
+        use bilrost::{Message as _, OwnedMessage as _};
+
+        use super::super::*;
+        use crate::GenerationalNodeId;
+        use crate::identifiers::PartitionId;
+        use crate::sharding::KeyRange;
+
+        /// Replica of the pre-v1.8 `RemoteQueryScannerOpen` wire shape.
+        #[derive(Debug, Clone, PartialEq, Eq, bilrost::Message)]
+        struct V17Open {
+            #[bilrost(1)]
+            partition_id: PartitionId,
+            #[bilrost(2)]
+            range: KeyRange,
+            #[bilrost(3)]
+            table: String,
+            #[bilrost(tag(4), encoding(plainbytes))]
+            projection_schema_bytes: Vec<u8>,
+            #[bilrost(tag(5))]
+            limit: Option<u64>,
+            #[bilrost(tag(6))]
+            batch_size: u64,
+            #[bilrost(tag(7))]
+            predicate: Option<RemoteQueryScannerPredicate>,
+            #[bilrost(tag(8))]
+            scanner_id: Option<ScannerId>,
+        }
+
+        /// Replica of the pre-v1.8 `RemoteQueryScannerOpened` wire shape.
+        #[derive(Debug, Clone, PartialEq, Eq, bilrost::Message, bilrost::Oneof)]
+        enum V17Opened {
+            Failure,
+            #[bilrost(1)]
+            Success {
+                scanner_id: ScannerId,
+            },
+        }
+
+        fn new_open(fragment: Option<RemoteQueryScannerFragment>) -> RemoteQueryScannerOpen {
+            RemoteQueryScannerOpen {
+                partition_id: PartitionId::from(7u16),
+                range: KeyRange::FULL,
+                table: "sys_vqueue_meta".to_owned(),
+                projection_schema_bytes: vec![1, 2, 3],
+                limit: Some(42),
+                batch_size: 128,
+                predicate: Some(RemoteQueryScannerPredicate {
+                    serialized_physical_expression: vec![9, 9],
+                }),
+                scanner_id: Some(ScannerId(GenerationalNodeId::new(1, 2), 3)),
+                fragment,
+            }
+        }
+
+        #[test]
+        fn new_coordinator_to_old_scanner_ignores_fragment() {
+            // a fragment-bearing open decoded by an old scanner: the unknown
+            // field is ignored and every pre-existing field is preserved, so
+            // the old scanner serves exactly the plain scan the coordinator
+            // falls back to.
+            let open = new_open(Some(RemoteQueryScannerFragment {
+                version: 1,
+                serialized_plan: vec![1; 64],
+                output_schema_bytes: vec![2; 32],
+            }));
+            let bytes = open.encode_fast().into_vec();
+            let old = V17Open::decode(bytes.as_slice()).expect("old scanner must decode");
+            assert_eq!(old.partition_id, open.partition_id);
+            assert_eq!(old.range, open.range);
+            assert_eq!(old.table, open.table);
+            assert_eq!(old.projection_schema_bytes, open.projection_schema_bytes);
+            assert_eq!(old.limit, open.limit);
+            assert_eq!(old.batch_size, open.batch_size);
+            assert_eq!(old.predicate, open.predicate);
+            assert_eq!(old.scanner_id, open.scanner_id);
+        }
+
+        #[test]
+        fn old_coordinator_to_new_scanner_has_no_fragment() {
+            let open = new_open(None);
+            let old = V17Open {
+                partition_id: open.partition_id,
+                range: open.range,
+                table: open.table.clone(),
+                projection_schema_bytes: open.projection_schema_bytes.clone(),
+                limit: open.limit,
+                batch_size: open.batch_size,
+                predicate: open.predicate.clone(),
+                scanner_id: open.scanner_id,
+            };
+            let bytes = old.encode_fast().into_vec();
+            let decoded =
+                RemoteQueryScannerOpen::decode(bytes.as_slice()).expect("new scanner must decode");
+            assert_eq!(decoded, open);
+        }
+
+        #[test]
+        fn opened_reply_compat_both_directions() {
+            let scanner_id = ScannerId(GenerationalNodeId::new(5, 6), 7);
+
+            // old scanner replying Success to a new coordinator
+            let bytes = V17Opened::Success { scanner_id }.encode_fast().into_vec();
+            assert_eq!(
+                RemoteQueryScannerOpened::decode(bytes.as_slice()).unwrap(),
+                RemoteQueryScannerOpened::Success { scanner_id }
+            );
+
+            // new scanner replying Success (no-fragment request) to an old coordinator
+            let bytes = RemoteQueryScannerOpened::Success { scanner_id }
+                .encode_fast()
+                .into_vec();
+            assert_eq!(
+                V17Opened::decode(bytes.as_slice()).unwrap(),
+                V17Opened::Success { scanner_id }
+            );
+
+            // failure representation unchanged in both directions
+            let bytes = RemoteQueryScannerOpened::Failure.encode_fast().into_vec();
+            assert_eq!(
+                V17Opened::decode(bytes.as_slice()).unwrap(),
+                V17Opened::Failure
+            );
+
+            // FragmentSuccess round-trips through the new type (only ever sent
+            // in reply to fragment-bearing requests, which old coordinators
+            // never produce)
+            let reply = RemoteQueryScannerOpened::FragmentSuccess(FragmentOpened {
+                scanner_id,
+                fragment_applied: true,
+            });
+            let bytes = reply.encode_fast().into_vec();
+            assert_eq!(
+                RemoteQueryScannerOpened::decode(bytes.as_slice()).unwrap(),
+                reply
+            );
+        }
+    }
 
     // V1/flexbuffers scanner next result type.
     #[derive(Deserialize)]
