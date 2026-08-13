@@ -16,9 +16,10 @@ use datafusion::error::DataFusionError;
 use datafusion::physical_expr::expressions::{CastExpr, DynamicFilterPhysicalExpr, UnKnownColumn};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion::physical_plan::{ExecutionPlan, InputOrderMode, PhysicalExpr};
 
 use crate::notes::QueryNotes;
 use crate::pushdown::exec::PartitionedFragmentExec;
@@ -70,9 +71,34 @@ fn try_rewrite(
     node: Arc<dyn ExecutionPlan>,
     notes: &QueryNotes,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>, DataFusionError> {
-    // collect the [FilterExec|ProjectionExec]* chain starting at this node
+    // an eligible chain may be topped by a partial aggregation:
+    // AggregateExec(Partial) -> [FilterExec|ProjectionExec]* -> scan
     let mut chain: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
     let mut current = node.clone();
+    let mut skipped_aggregation: Option<String> = None;
+    if let Some(agg) = current.downcast_ref::<AggregateExec>() {
+        if !matches!(agg.mode(), AggregateMode::Partial) {
+            // Final/Single aggregations never sit on the scan chain we push;
+            // keep descending to find the partial below.
+            return Ok(Transformed::no(node));
+        }
+        match check_partial_aggregation(agg, &node) {
+            Ok(()) => {
+                chain.push(current.clone());
+                current = current.children()[0].clone();
+            }
+            Err(reason) => {
+                // the filter/projection chain below remains pushable on its
+                // own (the coordinator-side aggregation consumes fragment
+                // output, which equals its original input); remember the
+                // reason and let descent handle the sub-chain
+                skipped_aggregation = Some(reason);
+                current = current.children()[0].clone();
+            }
+        }
+    }
+
+    // collect the [FilterExec|ProjectionExec]* part of the chain
     while current.downcast_ref::<FilterExec>().is_some()
         || current.downcast_ref::<ProjectionExec>().is_some()
     {
@@ -88,6 +114,15 @@ fn try_rewrite(
         return Ok(Transformed::no(node));
     };
     let table_name = scan.scanner().table_name().to_owned();
+
+    if let Some(reason) = skipped_aggregation {
+        notes.add(format!(
+            "table '{table_name}': not pushing partial aggregation: {reason}"
+        ));
+        // descend so the filter/projection chain below the aggregation gets
+        // its own chance to be pushed
+        return Ok(Transformed::no(node));
+    }
 
     if chain.is_empty() {
         // a bare scan: nothing to push. This is a leaf, so recursion ends
@@ -156,6 +191,51 @@ fn try_rewrite(
     ))
 }
 
+/// Checks that a partial aggregation is safe to push down: its partial
+/// states must merge correctly regardless of how the input rows are split
+/// into (per-partition) streams, and all its expressions must be safe to
+/// execute remotely. Returns a human-readable reason when it is not.
+fn check_partial_aggregation(
+    agg: &AggregateExec,
+    node: &Arc<dyn ExecutionPlan>,
+) -> Result<(), String> {
+    if !matches!(agg.input_order_mode(), InputOrderMode::Linear) {
+        return Err(format!(
+            "aggregation exploits its input ordering ({:?})",
+            agg.input_order_mode()
+        ));
+    }
+    if agg.limit_options().is_some() {
+        return Err("aggregation carries a group limit".to_owned());
+    }
+    if !agg.group_expr().is_single() {
+        return Err("grouping sets are not supported".to_owned());
+    }
+    if node.properties().output_ordering().is_some() {
+        // defensive: pushed-down execution changes per-stream row grouping,
+        // which is only unobservable when no output ordering is advertised
+        return Err("aggregation advertises an output ordering".to_owned());
+    }
+    for aggr in agg.aggr_expr() {
+        if aggr.is_distinct() {
+            return Err(format!("DISTINCT aggregate '{}'", aggr.name()));
+        }
+        if !aggr.order_bys().is_empty() {
+            return Err(format!("order-sensitive aggregate '{}'", aggr.name()));
+        }
+        for expr in aggr.expressions() {
+            check_remote_safe(&expr)?;
+        }
+    }
+    for (expr, _name) in agg.group_expr().expr() {
+        check_remote_safe(expr)?;
+    }
+    for filter in agg.filter_expr().iter().flatten() {
+        check_remote_safe(filter)?;
+    }
+    Ok(())
+}
+
 /// Checks that all expressions of a chain operator are safe to execute
 /// remotely. Returns a human-readable reason when they are not.
 fn check_operator_expressions(op: &Arc<dyn ExecutionPlan>) -> Result<(), String> {
@@ -164,17 +244,26 @@ fn check_operator_expressions(op: &Arc<dyn ExecutionPlan>) -> Result<(), String>
         exprs.push(filter.predicate().clone());
     } else if let Some(projection) = op.downcast_ref::<ProjectionExec>() {
         exprs.extend(projection.expr().iter().map(|p| p.expr.clone()));
+    } else if let Some(agg) = op.downcast_ref::<AggregateExec>() {
+        // fully validated by check_partial_aggregation before entering the
+        // chain
+        debug_assert!(matches!(agg.mode(), AggregateMode::Partial));
+        return Ok(());
     }
 
     for expr in exprs {
-        if is_volatile(&expr) {
-            return Err(format!(
-                "expression '{expr}' is volatile and would evaluate differently per node"
-            ));
-        }
-        check_expression_tree(&expr)?;
+        check_remote_safe(&expr)?;
     }
     Ok(())
+}
+
+fn check_remote_safe(expr: &Arc<dyn PhysicalExpr>) -> Result<(), String> {
+    if is_volatile(expr) {
+        return Err(format!(
+            "expression '{expr}' is volatile and would evaluate differently per node"
+        ));
+    }
+    check_expression_tree(expr)
 }
 
 fn check_expression_tree(expr: &Arc<dyn PhysicalExpr>) -> Result<(), String> {
@@ -191,11 +280,13 @@ fn check_expression_tree(expr: &Arc<dyn PhysicalExpr>) -> Result<(), String> {
             problem = Some(format!("expression '{expr}' contains an unresolved column"));
             return Ok(TreeNodeRecursion::Stop);
         }
+        // serialization drops CastOptions: the decoder reconstructs
+        // CastExpr::new(.., None), which resolves to DataFusion's
+        // DEFAULT_CAST_OPTIONS. Anything else (e.g. safe casts) would
+        // silently change error-vs-null-on-failure semantics remotely.
         if let Some(cast) = e.downcast_ref::<CastExpr>()
-            && cast.cast_options() != &Default::default()
+            && cast.cast_options() != &datafusion::common::format::DEFAULT_CAST_OPTIONS
         {
-            // serialization drops CastOptions, silently changing
-            // null-on-failure semantics
             problem = Some(format!(
                 "expression '{expr}' contains a cast with non-default options"
             ));

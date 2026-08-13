@@ -165,3 +165,95 @@ async fn volatile_expressions_are_not_pushed_down() {
     );
     assert!(!notes.iter().any(|n| n.contains("pushing scan fragment [")));
 }
+
+/// Plain aggregations (count/min/max/avg with filter and computed argument)
+/// pushed down as partial-aggregation fragments; the coordinator only merges
+/// partial states.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregation_pushdown() {
+    let mut engine =
+        MockQueryEngine::create_distributed(RemoteScannerMode::ExecutesFragments).await;
+    seed_both_partitions(&mut engine).await;
+
+    let query = "SELECT count(*) AS c, min(id) AS mn, max(id) AS mx, \
+                        avg(length(id)) AS avg_len \
+                 FROM sys_invocation_status WHERE status = 'completed'";
+
+    let (plain_rows, _) = run(&engine, query).await;
+    let (pushed_rows, pushed_notes) = run(
+        &engine,
+        &query.replace("SELECT", "SELECT /*+ enable pushdown */"),
+    )
+    .await;
+
+    assert_eq!(pushed_rows, plain_rows);
+    assert!(plain_rows.contains(" 4 "), "count must be 4: {plain_rows}");
+    assert!(
+        pushed_notes
+            .iter()
+            .any(|n| n.contains("pushing scan fragment") && n.contains("AggregateExec")),
+        "expected an aggregation pushdown note, got: {pushed_notes:?}"
+    );
+    assert!(!pushed_notes.iter().any(|n| n.contains("did not apply")));
+}
+
+/// GROUP BY pushed down: partial per-group states are computed on the
+/// scanners and merged by the coordinator's final aggregation.
+async fn group_by_pushdown(mode: RemoteScannerMode) {
+    let mut engine = MockQueryEngine::create_distributed(mode).await;
+    seed_both_partitions(&mut engine).await;
+
+    let query = "SELECT target_service_name AS svc, count(*) AS c \
+                 FROM sys_invocation_status GROUP BY target_service_name ORDER BY 1";
+
+    let (plain_rows, _) = run(&engine, query).await;
+    let (pushed_rows, pushed_notes) = run(
+        &engine,
+        &query.replace("SELECT", "SELECT /*+ enable pushdown */"),
+    )
+    .await;
+
+    assert_eq!(pushed_rows, plain_rows, "mode {mode:?}");
+    assert!(
+        pushed_notes
+            .iter()
+            .any(|n| n.contains("pushing scan fragment") && n.contains("AggregateExec")),
+        "mode {mode:?}: expected an aggregation pushdown note, got: {pushed_notes:?}"
+    );
+    if mode == RemoteScannerMode::OldIgnoresFragments {
+        assert!(
+            pushed_notes
+                .iter()
+                .any(|n| n.contains("did not apply the scan fragment")),
+            "mode {mode:?}: expected a fallback note, got: {pushed_notes:?}"
+        );
+    }
+}
+
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_by_pushdown_with_fragment_executing_scanner() {
+    group_by_pushdown(RemoteScannerMode::ExecutesFragments).await;
+}
+
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_by_pushdown_falls_back_on_old_scanner() {
+    group_by_pushdown(RemoteScannerMode::OldIgnoresFragments).await;
+}
+
+/// DISTINCT aggregates: results stay correct with the hint regardless of the
+/// push decision.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinct_aggregates_stay_correct() {
+    let mut engine =
+        MockQueryEngine::create_distributed(RemoteScannerMode::ExecutesFragments).await;
+    seed_both_partitions(&mut engine).await;
+
+    let query = "SELECT count(DISTINCT target_service_name) AS c FROM sys_invocation_status";
+    let (plain_rows, _) = run(&engine, query).await;
+    let (pushed_rows, _) = run(
+        &engine,
+        &query.replace("SELECT", "SELECT /*+ enable pushdown */"),
+    )
+    .await;
+    assert_eq!(pushed_rows, plain_rows);
+}
